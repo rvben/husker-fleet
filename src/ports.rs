@@ -474,7 +474,7 @@ impl HttpBackend {
         Ok(Self {
             client: Client::builder()
                 .no_proxy()
-                .user_agent(concat!("huskrelay/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!("husker-fleet/", env!("CARGO_PKG_VERSION")))
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(5))
                 // Cover the 120-second cold-boot wait plus the preflight command.

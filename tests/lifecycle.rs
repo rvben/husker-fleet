@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use huskrelay::{
+use husker_fleet::{
     config::Config,
     controller::Controller,
     ports::{Backend, Jit, Runner, Session, Vm},
@@ -92,7 +92,7 @@ struct Fake(Arc<Mutex<Remote>>);
 
 #[async_trait]
 impl Backend for Fake {
-    async fn inventory(&self, _: &huskrelay::config::Host) -> Result<Vec<Vm>> {
+    async fn inventory(&self, _: &husker_fleet::config::Host) -> Result<Vec<Vm>> {
         let r = self.0.lock().unwrap();
         if r.observation_fails {
             bail!("offline");
@@ -103,9 +103,10 @@ impl Backend for Fake {
         let mut r = self.0.lock().unwrap();
         r.calls.push("create".into());
         if r.create_rejected {
-            return Err(
-                huskrelay::ports::RemoteFailure(huskrelay::ports::FailureKind::Rejected).into(),
-            );
+            return Err(husker_fleet::ports::RemoteFailure(
+                husker_fleet::ports::FailureKind::Rejected,
+            )
+            .into());
         }
         let vm = Vm {
             id: "vm-generation-1".into(),
@@ -699,7 +700,7 @@ async fn renamed_runner_identity_is_never_deleted() {
 
 #[tokio::test]
 async fn freed_slot_revalidates_stale_automatic_demand_before_creating_any_vm() {
-    use huskrelay::demand::{self, Job, Observation, Snapshot};
+    use husker_fleet::demand::{self, Job, Observation, Snapshot};
     let mut cfg = config();
     cfg.profiles[0].automatic = true;
     let remote = Fake::default();

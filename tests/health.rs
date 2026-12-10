@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use huskrelay::{config::Config, health, store::Store};
+use husker_fleet::{config::Config, health, store::Store};
 use serde_json::json;
 const NOW: i64 = 2_000_000_000;
 

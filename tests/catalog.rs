@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use axum::{Json, Router, extract::State};
-use huskrelay::{
+use husker_fleet::{
     config::{Config, GitHubApp, RepositoryDiscovery},
     ports::HttpBackend,
 };
@@ -104,7 +104,7 @@ async fn discovers_all_platforms_for_52_private_repositories_with_platform_speci
     mac_profile.github_token_env = c.profiles[0].github_token_env.clone();
     let mut arm = mac_profile.clone();
     arm.id = "linux-arm64".into();
-    arm.os = huskrelay::config::GuestOs::Linux;
+    arm.os = husker_fleet::config::GuestOs::Linux;
     arm.macos_image = None;
     arm.kernel = "/images/arm64-kernel".into();
     arm.rootfs = "/images/arm64-rootfs.ext4".into();

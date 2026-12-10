@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use huskrelay::{
+use husker_fleet::{
     config::{Architecture, Config, GuestOs, HostBackend, LinuxVmm},
     store::Store,
 };

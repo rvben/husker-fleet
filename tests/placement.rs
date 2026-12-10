@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used)]
-use huskrelay::{
+use husker_fleet::{
     config::Config,
     demand::{self, Job, Observation, Snapshot},
     store::Store,
@@ -165,9 +165,9 @@ fn public_egress_configuration_rejects_empty_unsafe_or_incompatible_requests() {
     }
     cfg.profiles[0].public_egress_deny = Some(vec!["203.0.113.9".parse().unwrap()]);
     assert!(cfg.validate().is_ok());
-    cfg.hosts[0].backend = huskrelay::config::HostBackend::AppleVz;
-    cfg.hosts[0].architecture = huskrelay::config::Architecture::Arm64;
-    cfg.profiles[0].architecture = huskrelay::config::Architecture::Arm64;
+    cfg.hosts[0].backend = husker_fleet::config::HostBackend::AppleVz;
+    cfg.hosts[0].architecture = husker_fleet::config::Architecture::Arm64;
+    cfg.profiles[0].architecture = husker_fleet::config::Architecture::Arm64;
     assert!(
         cfg.validate()
             .unwrap_err()

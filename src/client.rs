@@ -1,4 +1,4 @@
-//! The `sandbox` commands: a client of the Huskrelay API that leases a sandbox,
+//! The `sandbox` commands: a client of the Husker Fleet API that leases a sandbox,
 //! runs commands in it with their output as it is produced, and copies files.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-/// Exit code when Huskrelay, the network or a local file is the failure, so it
+/// Exit code when Husker Fleet, the network or a local file is the failure, so it
 /// cannot be mistaken for the exit code of a command in the sandbox.
 pub const FLEET_FAILURE: i32 = 125;
 /// Exit code for a command that ended without one: cancelled or timed out.
@@ -530,9 +530,9 @@ pub fn schema() -> Value {
     ]);
     json!({
         "clispec": "0.3",
-        "name": "huskrelay sandbox",
+        "name": "husker-fleet sandbox",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Lease disposable Linux sandboxes from a Huskrelay API, run commands in them and copy files.",
+        "description": "Lease disposable Linux sandboxes from a Husker Fleet API, run commands in them and copy files.",
         "output": {"piped": "json", "tty": "json"},
         "notes": "Every command but exec prints one JSON value on standard output. A failure prints one JSON object {error, status?} on standard error and exits 125. The API URL comes from --api or FLEET_API_URL and the token from the variable named by --token-env (default FLEET_API_TOKEN); schema needs neither.",
         "global_args": [
@@ -560,7 +560,7 @@ pub fn schema() -> Value {
             {
                 "name": "exec", "mutating": true, "effects": "remote_write", "cardinality": "stream",
                 "description": "Run a command in the sandbox as its unprivileged user. Standard output and standard error of the command are written to the same streams here as they are produced.",
-                "notes": "The exit code is the command's own. 124: the command ended without an exit code (timed out or cancelled). 125: Huskrelay could not start or follow it. 130: interrupted, and the command was cancelled. When the host kept less output than the command wrote, the last line on standard error is {\"warning\": \"output_truncated\"}. No shell is implied: use -- /bin/sh -c '...' for shell syntax.",
+                "notes": "The exit code is the command's own. 124: the command ended without an exit code (timed out or cancelled). 125: Husker Fleet could not start or follow it. 130: interrupted, and the command was cancelled. When the host kept less output than the command wrote, the last line on standard error is {\"warning\": \"output_truncated\"}. No shell is implied: use -- /bin/sh -c '...' for shell syntax.",
                 "args": [
                     id,
                     {"name": "--cwd", "type": "string", "required": false, "description": "Absolute working directory in the sandbox"},
@@ -598,7 +598,7 @@ pub fn schema() -> Value {
             {"kind": "host_unavailable", "exit_code": 125, "retryable": true, "message": "The sandbox's host did not answer"},
             {"kind": "unavailable", "exit_code": 125, "retryable": true, "message": "The API is busy or cannot reach its state"},
             {"kind": "unreachable", "exit_code": 125, "retryable": true, "message": "No answer from the API URL"},
-            {"kind": "unexpected_response", "exit_code": 125, "retryable": false, "message": "Something other than the Huskrelay API answered", "hint": "Check --api and the proxy in front of it"},
+            {"kind": "unexpected_response", "exit_code": 125, "retryable": false, "message": "Something other than the Husker Fleet API answered", "hint": "Check --api and the proxy in front of it"},
             {"kind": "wait_timed_out", "exit_code": 125, "retryable": true, "message": "The sandbox was not ready within --wait-secs; it stays leased"},
             {"kind": "one_side_must_be_a_sandbox_path", "exit_code": 125, "retryable": false, "message": "cp needs exactly one SANDBOX_ID:/absolute/path"},
             {"kind": "local_file_unreadable", "exit_code": 125, "retryable": false, "message": "cp could not read the local source"},

@@ -4,7 +4,7 @@ use axum::{
     extract::State,
     http::{Method, Uri},
 };
-use huskrelay::{
+use husker_fleet::{
     config::Config,
     demand::{self, DemandSource, Job, Observation, Snapshot},
     ports::HttpBackend,
@@ -205,7 +205,7 @@ async fn platform_profiles_share_repository_reads_and_only_matching_jobs_create_
     struct Source(AtomicUsize);
     #[async_trait::async_trait]
     impl DemandSource for Source {
-        async fn snapshot(&self, _: &huskrelay::config::Profile) -> anyhow::Result<Snapshot> {
+        async fn snapshot(&self, _: &husker_fleet::config::Profile) -> anyhow::Result<Snapshot> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Snapshot {
                 jobs: vec![Job {
@@ -389,7 +389,7 @@ async fn snapshot_age_starts_before_the_remote_read_not_when_it_completes() {
     );
     #[async_trait::async_trait]
     impl DemandSource for Slow {
-        async fn snapshot(&self, _: &huskrelay::config::Profile) -> anyhow::Result<Snapshot> {
+        async fn snapshot(&self, _: &husker_fleet::config::Profile) -> anyhow::Result<Snapshot> {
             self.1
                 .lock()
                 .await

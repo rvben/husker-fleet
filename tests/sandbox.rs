@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
-use huskrelay::{
+use husker_fleet::{
     api, client,
     config::{ApiClient, Config},
     controller::Controller,
@@ -318,7 +318,7 @@ fn inventory(origin: &str) -> Config {
 
 /// Put a lease into the ledger exactly as given. `Store::save` keeps the later
 /// of two renewal times, so a test that moves one back writes the row itself.
-fn rewrite(state: &std::path::Path, lease: &huskrelay::store::Lease) {
+fn rewrite(state: &std::path::Path, lease: &husker_fleet::store::Lease) {
     let ledger = rusqlite::Connection::open(state.join("fleet.sqlite3")).unwrap();
     let changed = ledger
         .execute(
@@ -1281,7 +1281,7 @@ async fn a_sandbox_that_cannot_be_provisioned_tells_its_client_why() {
 
 #[tokio::test]
 async fn the_controller_ticks_early_only_while_standalone_work_moves() {
-    use huskrelay::controller::tick_due;
+    use husker_fleet::controller::tick_due;
     use std::time::Duration;
     let mut f = fixture().await;
     let idle = f.controller.store.standalone_work().unwrap();
@@ -1975,7 +1975,7 @@ fn the_api_refuses_to_start_exposed_or_without_clients() {
     let config = dir.path().join("fleet.toml");
     let run_with = |cfg: &Config, listen: &str, agents: Option<&str>, other: &str| {
         std::fs::write(&config, toml::to_string(cfg).unwrap()).unwrap();
-        let mut api = std::process::Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        let mut api = std::process::Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
             .arg("--config")
             .arg(&config)
             .arg("--state")
@@ -2172,7 +2172,7 @@ async fn a_local_api_is_reached_directly_whatever_proxy_the_environment_names() 
     .await;
     let api = f.api.clone();
     let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
             .args(["sandbox", "--api", &api, "ls"])
             .env("FLEET_API_TOKEN", AGENTS)
             .envs([
@@ -2202,7 +2202,7 @@ async fn a_local_api_is_reached_directly_whatever_proxy_the_environment_names() 
 #[test]
 fn a_sandbox_command_that_cannot_be_set_up_fails_like_any_other() {
     let run = |args: &[&str], env: &[(&str, &str)]| {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
             .arg("sandbox")
             .args(args)
             .env_remove("FLEET_API_URL")

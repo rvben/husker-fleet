@@ -1,11 +1,11 @@
 [package]
-name = "huskrelay-windows-worker"
+name = "husker-fleet-windows-worker"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-description = "Hyper-V worker for the Huskrelay scheduler"
+description = "Hyper-V worker for the Husker Fleet scheduler"
 license = "MIT"
-repository = "https://github.com/rvben/huskrelay"
+repository = "https://github.com/rvben/husker-fleet"
 
 [dependencies]
 anyhow = "1"

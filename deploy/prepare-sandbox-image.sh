@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Turn a trusted Linux rootfs into a sandbox or direct job image: a copy with
-# the Huskrelay image marker and an unprivileged user. The source is not modified.
+# the Husker Fleet image marker and an unprivileged user. The source is not modified.
 set -euo pipefail
 umask 077
 
@@ -41,13 +41,13 @@ trap cleanup EXIT
 cp --sparse=always -- "$source_image" "$candidate"
 mount -o loop "$candidate" "$mountpoint"
 
-# Huskrelay boots the image from its path, so the image needs an init system of
+# Husker Fleet boots the image from its path, so the image needs an init system of
 # its own. A rootfs imported from an OCI image uses the Husker agent as init,
 # which only works through its catalog entry: booted from a path, the guest
 # reports ready and then cannot start any command.
 init=$(chroot "$mountpoint" /usr/bin/readlink -e /sbin/init) || { echo 'The image has no /sbin/init; use a bootable rootfs.' >&2; exit 1; }
 [[ ${init##*/} != husker-agent ]] || { echo 'The image is an OCI import without an init system; use a bootable rootfs.' >&2; exit 1; }
-# Huskrelay starts every command with this exact path.
+# Husker Fleet starts every command with this exact path.
 chroot "$mountpoint" /usr/bin/test -x /usr/sbin/runuser || { echo 'The image has no /usr/sbin/runuser (install util-linux).' >&2; exit 1; }
 # A command's environment is set with this exact path.
 chroot "$mountpoint" /usr/bin/test -x /usr/bin/env || { echo 'The image has no /usr/bin/env.' >&2; exit 1; }

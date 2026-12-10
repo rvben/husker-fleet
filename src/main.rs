@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use huskrelay::demand;
-use huskrelay::{
+use husker_fleet::demand;
+use husker_fleet::{
     client, config::Config, controller::Controller, health, ports::HttpBackend, store::Store,
     webhook,
 };
@@ -86,7 +86,7 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8788")]
         listen: std::net::SocketAddr,
     },
-    /// Lease and use sandboxes as a client of a Huskrelay API. Needs no inventory
+    /// Lease and use sandboxes as a client of a Husker Fleet API. Needs no inventory
     /// or state; `sandbox schema` describes the commands for a program.
     Sandbox {
         /// The API's URL: https, or http on this machine. Defaults to FLEET_API_URL.
@@ -237,7 +237,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Command::Api { listen } = cli.command {
-        return huskrelay::api::serve(&state, &cli.config, listen).await;
+        return husker_fleet::api::serve(&state, &cli.config, listen).await;
     }
     if let Command::Webhook {
         listen,
@@ -746,7 +746,7 @@ async fn main() -> Result<()> {
                         _ = shutdown_rx.changed() => break,
                     }
                     let current = controller.store.standalone_work()?;
-                    if huskrelay::controller::tick_due(
+                    if husker_fleet::controller::tick_due(
                         &before,
                         &settled,
                         &current,

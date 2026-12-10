@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
-use huskrelay::{
+use husker_fleet::{
     config::Config,
     demand::{self, DemandSource, Job, Observation, Snapshot},
     ports::{Backend, HttpBackend},
@@ -63,9 +63,9 @@ fn filtered_egress_rejects_ambiguous_destinations_and_unsupported_workers() {
     }
     config.profiles[0].gitea.as_mut().unwrap().egress_https = Some(vec![]);
     config.validate().unwrap();
-    config.hosts[0].backend = huskrelay::config::HostBackend::AppleVz;
-    config.hosts[0].architecture = huskrelay::config::Architecture::Arm64;
-    config.profiles[0].architecture = huskrelay::config::Architecture::Arm64;
+    config.hosts[0].backend = husker_fleet::config::HostBackend::AppleVz;
+    config.hosts[0].architecture = husker_fleet::config::Architecture::Arm64;
+    config.profiles[0].architecture = husker_fleet::config::Architecture::Arm64;
     assert!(
         config
             .validate()
@@ -300,7 +300,7 @@ printf '{{"id":7,"name":"%s","address":"%s","labels":["%s"],"token":"single-job-
     visible.store(true, std::sync::atomic::Ordering::Relaxed);
     write_registrar(&registrar, false);
     let error = backend.jit(&lease).await.err().unwrap();
-    assert!(!huskrelay::ports::definitely_not_applied(&error));
+    assert!(!husker_fleet::ports::definitely_not_applied(&error));
     server.abort();
 }
 

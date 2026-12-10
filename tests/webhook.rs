@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use axum::http::StatusCode;
-use huskrelay::{config::Config, store::Store, webhook};
+use husker_fleet::{config::Config, store::Store, webhook};
 use ring::hmac;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -262,7 +262,7 @@ async fn notification_scans_only_hinted_repository_and_preserves_unrelated_reque
         extract::State,
         http::{Method, Uri},
     };
-    use huskrelay::{demand, ports::HttpBackend};
+    use husker_fleet::{demand, ports::HttpBackend};
     use std::sync::{Arc, Mutex};
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let router = axum::Router::new()
@@ -325,7 +325,7 @@ async fn notification_scans_only_hinted_repository_and_preserves_unrelated_reque
 
 #[test]
 fn failed_authoritative_reads_remain_pending_and_cannot_supply_capacity() {
-    use huskrelay::demand::{self, Observation};
+    use husker_fleet::demand::{self, Observation};
     let mut config: Config =
         toml::from_str(include_str!("../deploy/fleet.app.example.toml")).unwrap();
     config.repository_discovery = None;
@@ -342,7 +342,7 @@ fn failed_authoritative_reads_remain_pending_and_cannot_supply_capacity() {
     demand::apply_notification_refresh(&mut store, &config, observations, &hints, 200).unwrap();
     assert_eq!(store.webhook_hints().unwrap(), hints);
     assert!(store.all().unwrap().is_empty());
-    let report = huskrelay::health::report(&store, 401).unwrap();
+    let report = husker_fleet::health::report(&store, 401).unwrap();
     assert!(
         report
             .alerts

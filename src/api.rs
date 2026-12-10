@@ -1,4 +1,4 @@
-//! The Huskrelay API: clients lease sandboxes, run commands in them and move files,
+//! The Husker Fleet API: clients lease sandboxes, run commands in them and move files,
 //! without holding a host credential or learning which host serves them.
 
 use crate::{
@@ -331,7 +331,7 @@ async fn release(
     .await
 }
 
-/// Tell Huskrelay the client still uses the sandbox. With a renewal window in the
+/// Tell Husker Fleet the client still uses the sandbox. With a renewal window in the
 /// profile, the sandbox then lasts that long again, up to its lifetime.
 async fn renew(
     State(service): State<Arc<Service>>,

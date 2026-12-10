@@ -15,7 +15,7 @@ impl Drop for Running {
 
 #[test]
 fn invalid_inventory_preserves_cleanup_process_and_recovers_across_restart() {
-    use huskrelay::store::Store;
+    use husker_fleet::store::Store;
     let dir = tempfile::tempdir().unwrap();
     assert!(cli(dir.path(), &["init"]).status.success());
     let config = dir.path().join("inventory.toml");
@@ -23,7 +23,7 @@ fn invalid_inventory_preserves_cleanup_process_and_recovers_across_restart() {
     std::fs::write(&config, valid).unwrap();
     let start = || {
         Running(
-            Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+            Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
                 .args([
                     "--state",
                     dir.path().join("state").to_str().unwrap(),
@@ -81,7 +81,7 @@ fn invalid_inventory_preserves_cleanup_process_and_recovers_across_restart() {
     )
     .unwrap();
     let mut process = Running(
-        Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
             .args([
                 "--state",
                 dir.path().join("state").to_str().unwrap(),
@@ -106,7 +106,7 @@ fn invalid_inventory_preserves_cleanup_process_and_recovers_across_restart() {
 }
 
 fn cli(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+    Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
         .current_dir(root)
         .arg("--state")
         .arg(root.join("state"))
@@ -200,7 +200,7 @@ fn operational_commands_fail_closed_without_a_daemon_and_backup_is_private() {
             .status
             .success()
     );
-    assert!(huskrelay::store::Store::open(&snapshot).is_ok());
+    assert!(husker_fleet::store::Store::open(&snapshot).is_ok());
     assert!(
         !cli(dir.path(), &["backup", snapshot.to_str().unwrap()])
             .status
@@ -237,7 +237,7 @@ fn polling_interval_must_allow_enough_time_for_the_profile_lifecycle() {
             .replace("lifetime_secs = 1800", "lifetime_secs = 120"),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+    let out = Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
         .arg("--state")
         .arg(dir.path().join("state"))
         .arg("--config")

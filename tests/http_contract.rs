@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use huskrelay::{
+use husker_fleet::{
     config::Config,
     controller::Controller,
     ports::{Backend, HttpBackend},
@@ -55,7 +55,7 @@ async fn dispatch(
     assert_eq!(headers["authorization"], "Bearer fake-credential");
     assert_eq!(
         headers["user-agent"],
-        concat!("huskrelay/", env!("CARGO_PKG_VERSION"))
+        concat!("husker-fleet/", env!("CARGO_PKG_VERSION"))
     );
     let body = body.map(|b| b.0).unwrap_or(Value::Null);
     let mut s = state.lock().unwrap();
@@ -453,7 +453,7 @@ async fn direct_job_and_ci_share_a_slot_and_direct_result_survives_restart() {
     std::fs::write(&inventory, toml::to_string(&cfg).unwrap()).unwrap();
     controller.store = Store::init(&state).unwrap();
     let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        std::process::Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
             .arg("--config")
             .arg(&inventory)
             .arg("--state")
@@ -908,7 +908,7 @@ async fn macos_readiness_waits_across_ticks_without_reprovisioning_or_extending_
 
 #[tokio::test]
 async fn delayed_creation_uses_remaining_lifetime_instead_of_extending_the_reservation() {
-    use huskrelay::ports::Backend;
+    use husker_fleet::ports::Backend;
     let (cfg, mut c, remote, server) = fixture().await;
     let now = chrono::Utc::now().timestamp();
     c.store.admit(&cfg, now - 300).unwrap();
@@ -932,7 +932,7 @@ async fn delayed_creation_uses_remaining_lifetime_instead_of_extending_the_reser
 #[tokio::test]
 async fn linux_qemu_selector_preserves_hard_expiry_and_private_repository_checks() {
     let (mut cfg, mut c, remote, server) = fixture().await;
-    cfg.hosts[0].linux_vmm = huskrelay::config::LinuxVmm::Qemu;
+    cfg.hosts[0].linux_vmm = husker_fleet::config::LinuxVmm::Qemu;
     remote.lock().unwrap().qemu = true;
     // The fixture already queued a request; admission freezes the host selector.
     let now = chrono::Utc::now().timestamp();
@@ -1384,7 +1384,7 @@ async fn probe_fails_closed_for_legacy_api_unhealthy_host_or_public_repository()
 
 #[tokio::test]
 async fn unspecified_initrd_is_omitted_for_daemon_default_resolution() {
-    use huskrelay::ports::Backend;
+    use husker_fleet::ports::Backend;
     let (cfg, mut c, remote, server) = fixture().await;
     let now = chrono::Utc::now().timestamp();
     c.store.admit(&cfg, now).unwrap();
@@ -1404,7 +1404,7 @@ async fn unspecified_initrd_is_omitted_for_daemon_default_resolution() {
 
 #[tokio::test]
 async fn windows_lifecycle_uses_bounded_worker_commands_and_cleans_up() {
-    use huskrelay::config::{GuestOs, HostBackend};
+    use husker_fleet::config::{GuestOs, HostBackend};
     let (mut cfg, mut c, remote, server) = fixture().await;
     remote.lock().unwrap().windows = true;
     cfg.hosts[0].backend = HostBackend::HyperV;

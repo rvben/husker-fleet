@@ -1,11 +1,11 @@
 [package]
-name = "huskrelay"
+name = "husker-fleet"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Schedule disposable VMs for jobs, sandboxes and CI on Husker"
 license = "MIT"
-repository = "https://github.com/rvben/huskrelay"
+repository = "https://github.com/rvben/husker-fleet"
 
 [dependencies]
 anyhow = "1"

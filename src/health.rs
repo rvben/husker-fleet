@@ -451,7 +451,7 @@ pub fn metrics(report: &Report) -> String {
     let mut lines = Vec::new();
     for (name, (kind, samples)) in families {
         lines.push(format!(
-            "# HELP {name} Local Huskrelay operational snapshot."
+            "# HELP {name} Local Husker Fleet operational snapshot."
         ));
         lines.push(format!("# TYPE {name} {kind}"));
         lines.extend(samples);
