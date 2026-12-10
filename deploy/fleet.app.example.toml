@@ -1,0 +1,33 @@
+# One central controller. Add other Husker hosts here as network capacity grows.
+[github_app]
+app_id = "123456"
+installation_id = 12345678
+private_key_file = "/run/credentials/runner-fleet.service/github-app-key.pem"
+
+[repository_discovery]
+owner = "example"
+template = "private-linux"
+
+[[hosts]]
+id = "linux"
+url = "http://127.0.0.1:7777"
+token_env = "FLEET_HUSKER_TOKEN"
+slots = 1
+cpus = 2
+memory_mib = 1536
+
+[[profiles]]
+id = "private-linux"
+repository = "example/private-pilot"
+github_token_env = "FLEET_GITHUB_TOKEN"
+automatic = true
+hosts = ["linux"]
+rootfs = "/var/lib/husker/images/fleet-linux-v2.ext4"
+kernel = "/var/lib/husker/kernels/vmlinux"
+initrd = "/var/lib/husker/kernels/initramfs-x86_64-virt.gz"
+cpus = 2
+memory_mib = 1536
+lifetime_secs = 3600
+labels = ["fleet-linux"]
+runner_user = "runner"
+image_marker = "fleet-linux-v2"

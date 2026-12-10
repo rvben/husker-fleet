@@ -1,0 +1,250 @@
+#![allow(clippy::unwrap_used)]
+use serde_json::Value;
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+struct Running(std::process::Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn invalid_inventory_preserves_cleanup_process_and_recovers_across_restart() {
+    use huskrelay::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cli(dir.path(), &["init"]).status.success());
+    let config = dir.path().join("inventory.toml");
+    let valid = include_str!("../fleet.example.toml");
+    std::fs::write(&config, valid).unwrap();
+    let start = || {
+        Running(
+            Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+                .args([
+                    "--state",
+                    dir.path().join("state").to_str().unwrap(),
+                    "--config",
+                    config.to_str().unwrap(),
+                    "run",
+                    "--live",
+                    "--interval-secs",
+                    "1",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let wait_for = |rejected: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            let store = Store::open(&dir.path().join("state")).unwrap();
+            if let Some(value) = store.observation_value("discovery:configuration").unwrap()
+                && value["issue"].is_null() != rejected
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "configuration state did not converge"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let mut process = start();
+    wait_for(false);
+    std::fs::write(&config, "invalid = [").unwrap();
+    wait_for(true);
+    assert!(process.0.try_wait().unwrap().is_none());
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    let mut process = start();
+    // Wait beyond startup and its first tick: cached inventory survives restart.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    assert!(process.0.try_wait().unwrap().is_none());
+    std::fs::write(&config, valid).unwrap();
+    wait_for(false);
+    unsafe {
+        libc::kill(process.0.id() as i32, libc::SIGTERM);
+    }
+    assert!(process.0.wait().unwrap().success());
+    // A syntactically valid edit can still fail runtime admission checks. The
+    // same cached inventory must protect cleanup after a fresh process starts.
+    std::fs::write(
+        &config,
+        valid.replace("lifetime_secs = 1800", "lifetime_secs = 120"),
+    )
+    .unwrap();
+    let mut process = Running(
+        Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+            .args([
+                "--state",
+                dir.path().join("state").to_str().unwrap(),
+                "--config",
+                config.to_str().unwrap(),
+                "run",
+                "--live",
+                "--interval-secs",
+                "31",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(true);
+    assert!(process.0.try_wait().unwrap().is_none());
+    unsafe {
+        libc::kill(process.0.id() as i32, libc::SIGTERM);
+    }
+    assert!(process.0.wait().unwrap().success());
+}
+
+fn cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        .current_dir(root)
+        .arg("--state")
+        .arg(root.join("state"))
+        .args([
+            "--config",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/fleet.example.toml"),
+        ])
+        .args(args)
+        .env_remove("FLEET_GITHUB_TOKEN")
+        .env_remove("FLEET_HUSKER_TOKEN")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn inventory_validation_does_not_create_state_or_need_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = cli(dir.path(), &["check"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn probe_without_credentials_reports_failures_without_creating_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = cli(dir.path(), &["probe"]);
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["hosts"][0]["inventory_accessible"], false);
+    assert!(report["profiles"][0]["repository_private"].is_null());
+    assert!(!dir.path().join("state").exists());
+}
+
+#[test]
+fn queue_is_durable_idempotent_and_cancellable_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cli(dir.path(), &["init"]).status.success());
+    let first = cli(dir.path(), &["enqueue", "linux-smoke", "--key", "cli-1"]);
+    assert!(first.status.success());
+    let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let second = cli(dir.path(), &["enqueue", "linux-smoke", "--key", "cli-1"]);
+    assert!(second.status.success());
+    let second: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(first["id"], second["id"]);
+    assert!(
+        cli(dir.path(), &["cancel", first["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    let status = cli(dir.path(), &["status"]);
+    assert!(status.status.success());
+    let rows: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["cancelled"], true);
+}
+
+#[test]
+fn live_reconciliation_is_disabled_unless_explicitly_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [vec!["tick"], vec!["run"]] {
+        let out = cli(dir.path(), &args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("external mutations are disabled"));
+    }
+}
+
+#[test]
+fn operational_commands_fail_closed_without_a_daemon_and_backup_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cli(dir.path(), &["init"]).status.success());
+    let health = cli(dir.path(), &["health", "--check"]);
+    assert!(!health.status.success());
+    let report: Value = serde_json::from_slice(&health.stdout).unwrap();
+    assert_eq!(report["status"], "degraded");
+    assert_eq!(report["discovery"], serde_json::json!({}));
+    assert_eq!(report["issues"], serde_json::json!([]));
+    let metrics = cli(dir.path(), &["metrics"]);
+    assert!(metrics.status.success());
+    assert!(
+        String::from_utf8(metrics.stdout)
+            .unwrap()
+            .contains("runner_fleet_healthy 0\n")
+    );
+    let snapshot = dir.path().join("snapshot");
+    assert!(
+        cli(dir.path(), &["backup", snapshot.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(huskrelay::store::Store::open(&snapshot).is_ok());
+    assert!(
+        !cli(dir.path(), &["backup", snapshot.to_str().unwrap()])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn state_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cli(dir.path(), &["init"]).status.success());
+    assert!(cli(dir.path(), &["status"]).status.success());
+    for name in ["state", "state/fleet.sqlite3"] {
+        assert_eq!(
+            std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+}
+
+#[test]
+fn polling_interval_must_allow_enough_time_for_the_profile_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cli(dir.path(), &["init"]).status.success());
+    let config = dir.path().join("short.toml");
+    std::fs::write(
+        &config,
+        include_str!("../fleet.example.toml")
+            .replace("lifetime_secs = 1800", "lifetime_secs = 120"),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_huskrelay"))
+        .arg("--state")
+        .arg(dir.path().join("state"))
+        .arg("--config")
+        .arg(&config)
+        .args(["run", "--live", "--interval-secs", "60"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("one quarter"));
+}

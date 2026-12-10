@@ -1,0 +1,6 @@
+[project]
+branch = "main"
+
+[checks]
+tests = true
+test_command = "make check"

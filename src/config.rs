@@ -1,0 +1,694 @@
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub hosts: Vec<Host>,
+    pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub github_app: Option<GitHubApp>,
+    #[serde(default)]
+    pub repository_discovery: Option<RepositoryDiscovery>,
+    /// Clients allowed to lease sandboxes through the API.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_clients: Vec<ApiClient>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiClient {
+    pub id: String,
+    /// Environment key holding this client's bearer token.
+    pub token_env: String,
+    /// Sandbox profiles this client may lease.
+    pub profiles: Vec<String>,
+    /// Queued and live sandboxes this client may hold at once.
+    pub max_sandboxes: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubApp {
+    pub app_id: String,
+    pub installation_id: u64,
+    pub private_key_file: std::path::PathBuf,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryDiscovery {
+    pub owner: String,
+    pub template: String,
+    #[serde(default)]
+    pub additional_templates: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Host {
+    pub id: String,
+    pub url: String,
+    pub token_env: String,
+    pub slots: u32,
+    pub cpus: u32,
+    pub memory_mib: u32,
+    #[serde(default)]
+    pub backend: HostBackend,
+    #[serde(default)]
+    pub architecture: Architecture,
+    /// Linux daemon request selector; its health API still reports firecracker.
+    #[serde(default)]
+    pub linux_vmm: LinuxVmm,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxVmm {
+    #[default]
+    Firecracker,
+    Qemu,
+}
+
+impl LinuxVmm {
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Self::Firecracker => "firecracker",
+            Self::Qemu => "qemu",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostBackend {
+    #[default]
+    Firecracker,
+    AppleVz,
+    HyperV,
+}
+
+impl HostBackend {
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Self::Firecracker => "firecracker",
+            Self::AppleVz => "apple_vz",
+            Self::HyperV => "hyper_v",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Architecture {
+    #[default]
+    X64,
+    Arm64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestOs {
+    #[default]
+    Linux,
+    Macos,
+    Windows,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct: bool,
+    /// A guest that stays up for its lifetime and takes commands and files through the API.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox: bool,
+    /// A sandbox ends unless its client renews it within this many seconds,
+    /// so a client that is gone does not hold a guest for the whole lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew_secs: Option<u32>,
+    /// Sandbox HTTPS destinations. A sandbox with neither this nor
+    /// `public_egress_deny` has no network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_https: Option<Vec<String>>,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub github_token_env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitea: Option<Gitea>,
+    /// Request isolated public IPv4 networking and exclude these site WAN addresses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_egress_deny: Option<Vec<std::net::Ipv4Addr>>,
+    /// Admit workflow_run events for this GitHub workflow ID on the repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_workflow_run: Option<u64>,
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub rootfs: String,
+    #[serde(default)]
+    pub kernel: String,
+    #[serde(default)]
+    pub os: GuestOs,
+    #[serde(default)]
+    pub architecture: Architecture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd: Option<String>,
+    pub cpus: u32,
+    pub memory_mib: u32,
+    pub lifetime_secs: u32,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Must be a non-root account already prepared in the image.
+    pub runner_user: String,
+    /// Distinguishes a deliberately isolated pilot image from existing services.
+    pub image_marker: String,
+    /// Discover ready jobs instead of requiring an operator enqueue.
+    #[serde(default)]
+    pub automatic: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gitea {
+    pub origin: String,
+    /// Optional authenticated broker reached through a local transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_origin: Option<String>,
+    pub api_token_env: String,
+    pub registration_token_env: String,
+    pub registrar: std::path::PathBuf,
+    pub job_image: String,
+    /// Enables filtered networking when present, even with no extra destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_https: Option<Vec<String>>,
+}
+
+fn egress_dns_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.contains('.')
+        && name.parse::<std::net::IpAddr>().is_err()
+        && matches!(reqwest::Url::parse(&format!("https://{name}")), Ok(url)
+            if url.host_str() == Some(name))
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= 63
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
+}
+
+pub fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn is_linux_arm64_label(label: &str) -> bool {
+    label == "fleet-linux-arm64"
+        || label
+            .strip_prefix("fleet-linux-arm64-")
+            .is_some_and(|suffix| !suffix.is_empty())
+}
+
+impl Profile {
+    /// Direct jobs and sandboxes run without a CI provider.
+    pub fn standalone(&self) -> bool {
+        self.direct || self.sandbox
+    }
+
+    pub(crate) fn notification_scope(&self) -> String {
+        let repository = self.repository.to_ascii_lowercase();
+        match &self.gitea {
+            Some(g) => format!("{}/{repository}", g.origin),
+            None => repository,
+        }
+    }
+
+    pub(crate) fn demand_scope(&self) -> (&str, String, &str, Option<u64>) {
+        let (origin, token) = self
+            .gitea
+            .as_ref()
+            .map_or(("", self.github_token_env.as_str()), |g| {
+                (g.origin.as_str(), g.api_token_env.as_str())
+            });
+        (
+            origin,
+            self.repository.to_ascii_lowercase(),
+            token,
+            self.github_workflow_run,
+        )
+    }
+
+    pub fn compatible_with(&self, host: &Host) -> bool {
+        self.architecture == host.architecture
+            && (host.backend == HostBackend::Firecracker
+                || (self.public_egress_deny.is_none()
+                    && self.egress_https.is_none()
+                    && !self
+                        .gitea
+                        .as_ref()
+                        .is_some_and(|g| g.egress_https.is_some())))
+            && matches!(
+                (self.os, host.backend),
+                (
+                    GuestOs::Linux,
+                    HostBackend::Firecracker | HostBackend::AppleVz
+                ) | (GuestOs::Macos, HostBackend::AppleVz)
+                    | (GuestOs::Windows, HostBackend::HyperV)
+            )
+    }
+}
+
+fn environment_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !s.as_bytes()[0].is_ascii_digit()
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.profiles.iter().filter(|p| p.automatic).count() <= 256,
+            "at most 256 automatic profiles are supported per controller"
+        );
+        ensure!(
+            self.profiles
+                .iter()
+                .filter(|p| p.automatic)
+                .map(Profile::demand_scope)
+                .collect::<HashSet<_>>()
+                .len()
+                <= 64,
+            "at most 64 automatic repository credential scopes are supported per controller"
+        );
+        if let Some(app) = &self.github_app {
+            ensure!(
+                !app.app_id.is_empty()
+                    && app.installation_id > 0
+                    && app.private_key_file.is_absolute(),
+                "invalid GitHub App configuration"
+            );
+        }
+        if let Some(discovery) = &self.repository_discovery {
+            let templates: Vec<_> = std::iter::once(&discovery.template)
+                .chain(&discovery.additional_templates)
+                .collect();
+            ensure!(
+                identifier(&discovery.owner)
+                    && templates.len() <= 3
+                    && templates.iter().collect::<HashSet<_>>().len() == templates.len()
+                    && templates.iter().all(|id| self
+                        .profiles
+                        .iter()
+                        .any(|p| &p.id == *id && p.automatic && p.gitea.is_none())),
+                "repository discovery requires an automatic template profile and valid owner"
+            );
+            let platforms: HashSet<_> = templates
+                .iter()
+                .map(|id| {
+                    let p = self
+                        .profiles
+                        .iter()
+                        .find(|p| &p.id == *id)
+                        .expect("template checked above");
+                    (p.os, p.architecture)
+                })
+                .collect();
+            ensure!(
+                platforms.len() == templates.len(),
+                "discovery templates must use distinct guest platforms"
+            );
+            ensure!(
+                self.github_app.is_some(),
+                "repository discovery requires a GitHub App installation"
+            );
+        }
+        ensure!(
+            !self.hosts.is_empty() && !self.profiles.is_empty(),
+            "hosts and profiles are required"
+        );
+        let mut names = HashSet::new();
+        let mut origins = HashSet::new();
+        for h in &self.hosts {
+            ensure!(
+                h.backend == HostBackend::Firecracker || h.linux_vmm == LinuxVmm::Firecracker,
+                "Linux VMM selection requires a Linux daemon"
+            );
+            ensure!(
+                h.backend != HostBackend::AppleVz || h.architecture == Architecture::Arm64,
+                "Apple VZ hosts require arm64 architecture"
+            );
+            ensure!(
+                h.backend != HostBackend::HyperV || h.architecture == Architecture::X64,
+                "Hyper-V workers require x64 architecture"
+            );
+            ensure!(
+                identifier(&h.id) && names.insert(&h.id),
+                "invalid or duplicate host ID"
+            );
+            ensure!(
+                h.slots > 0 && h.cpus > 0 && h.memory_mib > 0,
+                "host budgets must be positive"
+            );
+            ensure!(
+                environment_key(&h.token_env),
+                "invalid host token environment key"
+            );
+            let url = reqwest::Url::parse(&h.url)?;
+            ensure!(
+                origins.insert(url.origin().ascii_serialization()),
+                "host URLs must identify distinct daemons"
+            );
+            let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"));
+            ensure!(
+                url.scheme() == "https" || (url.scheme() == "http" && loopback),
+                "Husker requires HTTPS or a loopback HTTP tunnel"
+            );
+            ensure!(
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.path() == "/",
+                "Husker URL must be an origin without credentials, path, query or fragment"
+            );
+        }
+        let mut profiles = HashSet::new();
+        let mut label_platforms = HashMap::new();
+        for p in &self.profiles {
+            ensure!(
+                identifier(&p.id) && profiles.insert(&p.id),
+                "invalid or duplicate profile ID"
+            );
+            if let Some(workflow_id) = p.github_workflow_run {
+                ensure!(
+                    workflow_id > 0 && p.automatic && !p.standalone() && p.gitea.is_none(),
+                    "github_workflow_run requires a positive workflow ID and an automatic GitHub profile"
+                );
+            }
+            if let Some(deny) = &p.public_egress_deny {
+                ensure!(
+                    !p.direct
+                        && p.egress_https.is_none()
+                        && p.gitea.is_none()
+                        && p.os == GuestOs::Linux
+                        && (1..=16).contains(&deny.len())
+                        && deny.iter().copied().collect::<HashSet<_>>().len() == deny.len()
+                        && deny.iter().all(|ip| {
+                            !ip.is_unspecified()
+                                && !ip.is_multicast()
+                                && *ip != std::net::Ipv4Addr::BROADCAST
+                        }),
+                    "public_egress_deny requires a Linux GitHub or sandbox profile without egress_https and 1 to 16 unique IPv4 exclusions"
+                );
+            }
+            ensure!(
+                !(p.direct && p.sandbox),
+                "a profile is either a direct job or a sandbox"
+            );
+            if let Some(window) = p.renew_secs {
+                ensure!(
+                    p.sandbox && (30..=p.lifetime_secs).contains(&window),
+                    "renew_secs requires a sandbox profile and 30 seconds to the profile lifetime"
+                );
+            }
+            if let Some(destinations) = &p.egress_https {
+                ensure!(
+                    p.sandbox
+                        && (1..=32).contains(&destinations.len())
+                        && destinations.iter().all(|name| egress_dns_name(name))
+                        && destinations.iter().collect::<HashSet<_>>().len() == destinations.len(),
+                    "egress_https requires a sandbox profile and 1 to 32 unique DNS names"
+                );
+            }
+            if p.standalone() {
+                ensure!(
+                    p.os == GuestOs::Linux
+                        && p.repository.is_empty()
+                        && p.github_token_env.is_empty()
+                        && p.gitea.is_none()
+                        && p.labels.is_empty()
+                        && !p.automatic,
+                    "direct and sandbox profiles require a Linux guest and no CI settings"
+                );
+            } else {
+                let parts: Vec<_> = p.repository.split('/').collect();
+                ensure!(
+                    parts.len() == 2
+                        && parts.iter().all(|s| !s.is_empty()
+                            && s.len() <= 100
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+                        && !parts.contains(&".")
+                        && !parts.contains(&".."),
+                    "repository must be owner/repo"
+                );
+            }
+            if let Some(gitea) = &p.gitea {
+                let url = reqwest::Url::parse(&gitea.origin)?;
+                let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+                ensure!(
+                    (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                        && url.path() == "/"
+                        && gitea.origin == url.origin().ascii_serialization(),
+                    "Gitea requires a canonical HTTPS origin or loopback HTTP for tests"
+                );
+                if let Some(endpoint) = &gitea.api_origin {
+                    let api = reqwest::Url::parse(endpoint)?;
+                    ensure!(
+                        url.scheme() == "https"
+                            && api.scheme() == "http"
+                            && matches!(api.host_str(), Some("127.0.0.1" | "[::1]"))
+                            && api.port().is_some_and(|port| port != 0)
+                            && endpoint == &api.origin().ascii_serialization(),
+                        "Gitea API broker must be a canonical loopback HTTP origin with a port"
+                    );
+                }
+                if let Some(extra) = &gitea.egress_https {
+                    let mut destinations = HashSet::new();
+                    ensure!(
+                        url.scheme() == "https"
+                            && url.host_str().is_some_and(egress_dns_name)
+                            && url.port() != Some(0)
+                            && extra.len() <= 31
+                            && extra.iter().all(|name| {
+                                egress_dns_name(name)
+                                    && (url.port().is_some() || url.host_str() != Some(name))
+                                    && destinations.insert(name)
+                            }),
+                        "Gitea filtered egress requires an HTTPS DNS origin and unique HTTPS DNS destinations"
+                    );
+                }
+                ensure!(
+                    p.github_token_env.is_empty()
+                        && environment_key(&gitea.api_token_env)
+                        && environment_key(&gitea.registration_token_env)
+                        && gitea.api_token_env != gitea.registration_token_env
+                        && gitea.registrar.is_absolute()
+                        && p.os == GuestOs::Linux,
+                    "Gitea requires distinct credential keys, an absolute registrar path and a Linux guest"
+                );
+                ensure!(
+                    gitea
+                        .job_image
+                        .split_once("@sha256:")
+                        .is_some_and(|(image, hash)| {
+                            !image.is_empty()
+                                && image
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+                                && hash.len() == 64
+                                && hash
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        }),
+                    "Gitea job image must be pinned by SHA-256 digest"
+                );
+            } else if !p.standalone() {
+                ensure!(
+                    environment_key(&p.github_token_env),
+                    "invalid GitHub token environment key"
+                );
+            }
+            ensure!(
+                !p.hosts.is_empty()
+                    && p.hosts.iter().all(|id| self
+                        .hosts
+                        .iter()
+                        .any(|h| h.id == *id && p.compatible_with(h))),
+                "unknown or incompatible profile host"
+            );
+            ensure!(
+                p.cpus > 0 && p.memory_mib >= 256 && (120..=86400).contains(&p.lifetime_secs),
+                "invalid profile resources or lifetime"
+            );
+            ensure!(
+                p.hosts.iter().any(|id| self
+                    .hosts
+                    .iter()
+                    .any(|h| h.id == *id && h.cpus >= p.cpus && h.memory_mib >= p.memory_mib)),
+                "profile exceeds every host budget"
+            );
+            ensure!(
+                identifier(&p.runner_user) && p.runner_user != "root",
+                "runner account must be non-root"
+            );
+            ensure!(identifier(&p.image_marker), "invalid pilot image marker");
+            match p.os {
+                GuestOs::Linux => {
+                    ensure!(
+                        p.macos_image.is_none() && p.windows_image.is_none(),
+                        "Linux profile cannot use a native guest image"
+                    );
+                    ensure!(
+                        p.rootfs.starts_with('/') && p.kernel.starts_with('/'),
+                        "image and kernel must be absolute host paths"
+                    );
+                }
+                GuestOs::Macos => {
+                    ensure!(
+                        p.architecture == Architecture::Arm64
+                            && p.cpus >= 2
+                            && p.memory_mib >= 4096,
+                        "macOS profiles require arm64, at least 2 CPUs and 4096 MiB"
+                    );
+                    ensure!(
+                        p.windows_image.is_none()
+                            && p.macos_image.as_ref().is_some_and(|s| identifier(s))
+                            && p.rootfs.is_empty()
+                            && p.kernel.is_empty()
+                            && p.initrd.is_none(),
+                        "macOS requires an installed image name and no Linux boot paths"
+                    );
+                }
+                GuestOs::Windows => {
+                    ensure!(
+                        p.architecture == Architecture::X64 && p.cpus >= 2 && p.memory_mib >= 4096,
+                        "Windows profiles require x64, at least 2 CPUs and 4096 MiB"
+                    );
+                    ensure!(
+                        p.windows_image.as_ref().is_some_and(|s| identifier(s))
+                            && p.macos_image.is_none()
+                            && p.rootfs.is_empty()
+                            && p.kernel.is_empty()
+                            && p.initrd.is_none(),
+                        "Windows requires an installed image name and no other boot paths"
+                    );
+                }
+            }
+            if p.os == GuestOs::Windows {
+                ensure!(
+                    p.labels.iter().any(|l| l == "fleet-windows-x64"),
+                    "Windows profiles require fleet-windows-x64"
+                );
+                ensure!(
+                    !p.runner_user.eq_ignore_ascii_case("administrator"),
+                    "Windows runner must not be an administrator"
+                );
+            }
+            ensure!(
+                p.initrd.as_ref().is_none_or(|path| path.starts_with('/')),
+                "initrd must be an absolute host path"
+            );
+            if p.standalone() {
+                continue;
+            }
+            ensure!(
+                !p.labels.is_empty()
+                    && p.labels.len() <= 95
+                    && p.labels.iter().all(|l| identifier(l)),
+                "labels must be simple identifiers"
+            );
+            if !p.labels.iter().all(|l| l.starts_with("fleet-")) {
+                bail!("profiles require dedicated fleet-* labels");
+            }
+            if p.architecture == Architecture::Arm64 {
+                ensure!(
+                    p.labels.iter().any(|label| match p.os {
+                        GuestOs::Macos => label == "fleet-macos-arm64",
+                        GuestOs::Linux => is_linux_arm64_label(label),
+                        GuestOs::Windows => false,
+                    }),
+                    "ARM profiles require a platform-specific fleet label"
+                );
+                ensure!(
+                    !p.labels.iter().any(|l| matches!(
+                        l.to_ascii_lowercase().as_str(),
+                        "fleet-linux" | "fleet-pilot-linux"
+                    )),
+                    "ARM profiles cannot advertise legacy x64 routing labels"
+                );
+            }
+            for label in &p.labels {
+                let label = label.to_ascii_lowercase();
+                let platform = (p.os, p.architecture);
+                if let Some(previous) = label_platforms.insert(label.clone(), platform) {
+                    ensure!(
+                        previous == platform,
+                        "a fleet label cannot route jobs to different guest platforms"
+                    );
+                }
+                ensure!(
+                    (label != "fleet-macos-arm64"
+                        || (p.os == GuestOs::Macos && p.architecture == Architecture::Arm64))
+                        && (!is_linux_arm64_label(&label)
+                            || (p.os == GuestOs::Linux && p.architecture == Architecture::Arm64))
+                        && (label != "fleet-windows-x64"
+                            || (p.os == GuestOs::Windows && p.architecture == Architecture::X64))
+                        && (label != "fleet-linux-x64"
+                            || (p.os == GuestOs::Linux && p.architecture == Architecture::X64)),
+                    "fleet platform label does not match the guest platform"
+                );
+            }
+        }
+        let mut clients = HashSet::new();
+        let mut tokens = HashSet::new();
+        for client in &self.api_clients {
+            ensure!(
+                identifier(&client.id) && client.id.len() <= 40 && clients.insert(&client.id),
+                "invalid or duplicate API client ID"
+            );
+            ensure!(
+                environment_key(&client.token_env) && tokens.insert(&client.token_env),
+                "API clients require distinct token environment keys"
+            );
+            ensure!(
+                (1..=64).contains(&client.max_sandboxes),
+                "an API client may hold 1 to 64 sandboxes"
+            );
+            ensure!(
+                !client.profiles.is_empty()
+                    && client.profiles.iter().collect::<HashSet<_>>().len()
+                        == client.profiles.len()
+                    && client
+                        .profiles
+                        .iter()
+                        .all(|id| self.profiles.iter().any(|p| &p.id == id && p.sandbox)),
+                "API clients require unique sandbox profiles"
+            );
+        }
+        Ok(())
+    }
+}

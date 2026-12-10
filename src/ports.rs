@@ -1,0 +1,1109 @@
+use crate::{
+    config::{Architecture, Config, GuestOs, Host},
+    store::{JobResult, Lease},
+};
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    NotSent,
+    Rejected,
+    HostMemoryPressure,
+    Ambiguous,
+}
+
+#[derive(Debug)]
+pub struct RemoteFailure(pub FailureKind);
+impl std::fmt::Display for RemoteFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            FailureKind::NotSent => "remote request was not sent",
+            FailureKind::Rejected => "remote request was rejected",
+            FailureKind::HostMemoryPressure => "worker refused VM creation to preserve host memory",
+            FailureKind::Ambiguous => "remote request outcome is ambiguous",
+        })
+    }
+}
+impl std::error::Error for RemoteFailure {}
+
+/// A provisioning failure whose cause the lease's owner can act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unprovisioned {
+    /// The guest booted and its image is not what the profile describes.
+    ImageCheck,
+    /// The guest did not become reachable within its boot budget.
+    BootTimeout,
+}
+impl std::fmt::Display for Unprovisioned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ImageCheck => "guest image failed preflight",
+            Self::BootTimeout => "guest boot readiness timed out",
+        })
+    }
+}
+impl std::error::Error for Unprovisioned {}
+
+pub fn definitely_not_applied(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<RemoteFailure>()
+        .is_some_and(|e| e.0 != FailureKind::Ambiguous)
+}
+
+async fn is_husker_memory_refusal(mut response: Response) -> bool {
+    const MAX_BYTES: usize = 4096;
+
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_BYTES - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return false,
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct ErrorKind {
+        kind: String,
+    }
+
+    serde_json::from_slice::<ErrorKind>(&body)
+        .is_ok_and(|reply| reply.kind == "host_memory_reserve")
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Vm {
+    pub id: String,
+    pub name: String,
+    pub owner: Option<String>,
+    pub expires_at: Option<String>,
+    pub state: Option<String>,
+    pub public_egress_deny: Option<Vec<std::net::Ipv4Addr>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Runner {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+pub struct Jit {
+    pub runner: Runner,
+    pub encoded_jit_config: String,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct Session {
+    pub id: String,
+    pub state: String,
+    pub exit_code: Option<i32>,
+}
+
+#[async_trait]
+pub trait Backend: Sync {
+    async fn inventory(&self, host: &Host) -> Result<Vec<Vm>>;
+    async fn create_vm(&self, lease: &Lease) -> Result<Vm>;
+    async fn vm(&self, lease: &Lease) -> Result<Option<Vm>>;
+    async fn ready(&self, _lease: &Lease) -> Result<bool> {
+        Ok(true)
+    }
+    async fn preflight(&self, lease: &Lease) -> Result<()>;
+    async fn jit(&self, lease: &Lease) -> Result<Jit>;
+    async fn launch(&self, lease: &Lease, jit: &str) -> Result<Session>;
+    async fn launch_job(&self, _lease: &Lease) -> Result<Session> {
+        Err(RemoteFailure(FailureKind::Rejected).into())
+    }
+    async fn find_job_session(&self, _lease: &Lease) -> Result<Option<Session>> {
+        anyhow::bail!("direct job session lookup is unavailable")
+    }
+    async fn session(&self, lease: &Lease) -> Result<Session>;
+    async fn collect_job(&self, _lease: &Lease, _session: &Session) -> Result<JobResult> {
+        anyhow::bail!("direct job output is unavailable")
+    }
+    async fn destroy_vm(&self, lease: &Lease) -> Result<()>;
+    async fn runners(&self, lease: &Lease) -> Result<Vec<Runner>>;
+    async fn runner(&self, lease: &Lease, id: u64) -> Result<Option<Runner>>;
+    async fn delete_runner(&self, lease: &Lease, id: u64) -> Result<()>;
+}
+
+#[derive(Clone)]
+pub struct HttpBackend {
+    pub(crate) client: Client,
+    pub(crate) github_origin: String,
+    pub(crate) secret_source: fn(&str) -> Result<String>,
+    app: Option<crate::auth::AppAuth>,
+}
+
+#[derive(Serialize)]
+pub struct ProbeReport {
+    pub hosts: Vec<HostProbe>,
+    pub profiles: Vec<ProfileProbe>,
+}
+
+#[derive(Serialize)]
+pub struct HostProbe {
+    pub host: String,
+    pub healthy_backend: bool,
+    pub inventory_accessible: bool,
+    pub hard_expiry_api: bool,
+    pub session_submission_api: bool,
+    pub readiness_api: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_session_api: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_api: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub struct ProfileProbe {
+    pub profile: String,
+    pub repository_private: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gitea_actions_ready: Option<bool>,
+    pub runner_inventory_accessible: bool,
+}
+
+impl ProbeReport {
+    pub fn passed(&self) -> bool {
+        self.hosts.iter().all(|h| {
+            h.healthy_backend
+                && h.inventory_accessible
+                && h.hard_expiry_api
+                && h.session_submission_api
+                && h.readiness_api
+                && h.job_session_api != Some(false)
+                && h.sandbox_api != Some(false)
+        }) && self.profiles.iter().all(|p| {
+            p.repository_private == Some(true)
+                && p.gitea_actions_ready != Some(false)
+                && p.runner_inventory_accessible
+        })
+    }
+}
+
+impl HttpBackend {
+    /// Cheap authenticated HTTP health read; avoids worker management channels.
+    pub async fn host_health(&self, host: &Host) -> Result<()> {
+        let health: Value = self
+            .request(
+                Method::GET,
+                &host.url,
+                &host.token_env,
+                "/v1/health",
+                None,
+                false,
+            )
+            .await?
+            .context("empty host health response")?;
+        ensure!(health["status"] == "ok", "host health check failed");
+        Ok(())
+    }
+
+    /// Import only selected, private, non-archived repositories belonging to the
+    /// configured owner. The stable GitHub ID keeps generated profile IDs short.
+    pub async fn expand_config(&self, config: &Config) -> Result<Config> {
+        let Some(discovery) = &config.repository_discovery else {
+            return Ok(config.clone());
+        };
+        let template = config
+            .profiles
+            .iter()
+            .find(|p| p.id == discovery.template)
+            .context("repository discovery template missing")?;
+        let templates: Vec<_> = std::iter::once(&discovery.template)
+            .chain(&discovery.additional_templates)
+            .map(|id| {
+                config
+                    .profiles
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .context("repository discovery template missing")
+            })
+            .collect::<Result<_>>()?;
+        let mut expanded = config.clone();
+        expanded.repository_discovery = None;
+        expanded
+            .profiles
+            .retain(|p| !templates.iter().any(|t| t.id == p.id));
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0usize;
+        for page in 1..=20 {
+            let response: Value = self
+                .request(
+                    Method::GET,
+                    &self.github_origin,
+                    &template.github_token_env,
+                    &format!("/installation/repositories?per_page=100&page={page}"),
+                    None,
+                    false,
+                )
+                .await?
+                .context("empty installation repository response")?;
+            let total = response["total_count"]
+                .as_u64()
+                .context("missing installation repository count")?;
+            ensure!(total <= 2000, "installation repository limit exceeded");
+            let repos = response["repositories"]
+                .as_array()
+                .context("invalid installation repository list")?;
+            for repo in repos {
+                let id = repo["id"]
+                    .as_u64()
+                    .filter(|id| *id > 0)
+                    .context("invalid repository ID")?;
+                ensure!(seen.insert(id), "unstable installation pagination");
+                count += 1;
+                if repo["private"] != true
+                    || repo["archived"] != false
+                    || repo["disabled"] != false
+                    || !repo["owner"]["login"]
+                        .as_str()
+                        .is_some_and(|o| o.eq_ignore_ascii_case(&discovery.owner))
+                {
+                    continue;
+                }
+                let name = repo["full_name"]
+                    .as_str()
+                    .context("missing repository name")?;
+                for (index, template) in templates.iter().enumerate() {
+                    if expanded.profiles.iter().any(|p| {
+                        p.gitea.is_none()
+                            && p.repository.eq_ignore_ascii_case(name)
+                            && p.os == template.os
+                            && p.architecture == template.architecture
+                    }) {
+                        continue;
+                    }
+                    let mut profile = (*template).clone();
+                    profile.id = if index == 0 {
+                        format!("discovered-{id}")
+                    } else {
+                        format!(
+                            "discovered-{id}-{}-{}",
+                            match profile.os {
+                                GuestOs::Macos => "macos",
+                                GuestOs::Linux => "linux",
+                                GuestOs::Windows => "windows",
+                            },
+                            if profile.architecture == Architecture::Arm64 {
+                                "arm64"
+                            } else {
+                                "x64"
+                            }
+                        )
+                    };
+                    profile.repository = name.into();
+                    expanded.profiles.push(profile);
+                }
+            }
+            if count as u64 >= total {
+                expanded.validate()?;
+                return Ok(expanded);
+            }
+            ensure!(!repos.is_empty(), "incomplete installation pagination");
+        }
+        anyhow::bail!("installation repository limit exceeded")
+    }
+    pub fn configured(config: &Config) -> Result<Self> {
+        let mut backend = Self::new()?;
+        backend.app = config
+            .github_app
+            .as_ref()
+            .map(crate::auth::AppAuth::load)
+            .transpose()?;
+        Ok(backend)
+    }
+    /// GET-only connectivity and API contract checks. Does not prove image readiness,
+    /// guest protocol compatibility, spare capacity, or GitHub write permissions.
+    pub async fn probe(&self, config: &Config) -> Result<ProbeReport> {
+        config.validate()?;
+        let mut report = ProbeReport {
+            hosts: Vec::new(),
+            profiles: Vec::new(),
+        };
+        for host in &config.hosts {
+            let health = self
+                .request::<Value>(
+                    Method::GET,
+                    &host.url,
+                    &host.token_env,
+                    "/v1/health",
+                    None,
+                    false,
+                )
+                .await
+                .ok()
+                .flatten();
+            let schema = self
+                .request::<Value>(
+                    Method::GET,
+                    &host.url,
+                    &host.token_env,
+                    "/api-docs/openapi.json",
+                    None,
+                    false,
+                )
+                .await
+                .ok()
+                .flatten();
+            report.hosts.push(HostProbe {
+                host: host.id.clone(),
+                healthy_backend: health.as_ref().is_some_and(|h| {
+                    h["status"] == "ok" && h["backend"] == host.backend.api_name()
+                }),
+                inventory_accessible: self.inventory(host).await.is_ok(),
+                hard_expiry_api: schema.as_ref().is_some_and(|s| {
+                    s.pointer("/components/schemas/CreateVmApiRequest")
+                        .is_some_and(|request| {
+                            schema_property(s, request, "expires_after_secs", 0)
+                                && schema_property(s, request, "owner", 0)
+                        })
+                        && s.pointer("/paths/~1v1~1vms/post").is_some()
+                }),
+                session_submission_api: schema.as_ref().is_some_and(|s| {
+                    s.pointer("/paths/~1v1~1vms~1{name}~1session-submissions/post")
+                        .is_some()
+                }),
+                readiness_api: schema
+                    .as_ref()
+                    .is_some_and(|s| s.pointer("/paths/~1v1~1vms~1{name}~1ready/get").is_some()),
+                job_session_api: config
+                    .profiles
+                    .iter()
+                    .any(|p| p.standalone() && p.hosts.contains(&host.id))
+                    .then(|| {
+                        schema.as_ref().is_some_and(|s| {
+                            s.pointer("/paths/~1v1~1vms~1{name}~1sessions/get")
+                                .is_some()
+                                && s.pointer("/paths/~1v1~1vms~1{name}~1sessions~1{id}~1events/get")
+                                    .is_some()
+                        })
+                    }),
+                sandbox_api: config
+                    .profiles
+                    .iter()
+                    .any(|p| p.sandbox && p.hosts.contains(&host.id))
+                    .then(|| {
+                        schema.as_ref().is_some_and(|s| {
+                            [
+                                "/paths/~1v1~1vms~1{name}~1sessions~1{id}~1cancel/post",
+                                "/paths/~1v1~1vms~1{name}~1files~1read/post",
+                                "/paths/~1v1~1vms~1{name}~1files~1write/post",
+                            ]
+                            .iter()
+                            .all(|path| s.pointer(path).is_some())
+                        })
+                    }),
+            });
+        }
+        for profile in config.profiles.iter().filter(|p| !p.standalone()) {
+            if profile.gitea.is_some() {
+                let repository = self.gitea_repository(profile).await.ok();
+                report.profiles.push(ProfileProbe {
+                    profile: profile.id.clone(),
+                    repository_private: repository.as_ref().map(|r| r.private),
+                    gitea_actions_ready: repository.as_ref().map(|r| r.actions_ready()),
+                    runner_inventory_accessible: self.gitea_runners(profile).await.is_ok(),
+                });
+                continue;
+            }
+            let repository = self
+                .request::<Value>(
+                    Method::GET,
+                    &self.github_origin,
+                    &profile.github_token_env,
+                    &format!("/repos/{}", profile.repository),
+                    None,
+                    false,
+                )
+                .await
+                .ok()
+                .flatten();
+            #[derive(Deserialize)]
+            struct RunnerPage {
+                total_count: u64,
+                runners: Vec<Runner>,
+            }
+            let runners = self
+                .request::<RunnerPage>(
+                    Method::GET,
+                    &self.github_origin,
+                    &profile.github_token_env,
+                    &format!("/repos/{}/actions/runners?per_page=1", profile.repository),
+                    None,
+                    false,
+                )
+                .await
+                .ok()
+                .flatten();
+            report.profiles.push(ProfileProbe {
+                profile: profile.id.clone(),
+                repository_private: repository.and_then(|r| r["private"].as_bool()),
+                gitea_actions_ready: None,
+                runner_inventory_accessible: runners.is_some_and(|r| {
+                    (r.total_count == 0 && r.runners.is_empty())
+                        || (r.total_count > 0 && !r.runners.is_empty())
+                }),
+            });
+        }
+        Ok(report)
+    }
+    pub fn new() -> Result<Self> {
+        Self::with_origin("https://api.github.com")
+    }
+
+    /// Alternate origin is for local protocol tests; production CLI uses new().
+    #[doc(hidden)]
+    pub fn with_origin(origin: &str) -> Result<Self> {
+        Self::with_secret_source(origin, Self::secret)
+    }
+
+    /// Allows an in-memory credential broker without putting secrets in inventory or state.
+    pub fn with_secret_source(
+        origin: &str,
+        secret_source: fn(&str) -> Result<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: Client::builder()
+                .no_proxy()
+                .user_agent(concat!("huskrelay/", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                // Cover the 120-second cold-boot wait plus the preflight command.
+                .timeout(Duration::from_secs(150))
+                .build()?,
+            github_origin: origin.into(),
+            secret_source,
+            app: None,
+        })
+    }
+
+    fn secret(key: &str) -> Result<String> {
+        let value = std::env::var(key)
+            .with_context(|| format!("required credential environment key is unset: {key}"))?;
+        ensure!(
+            !value.trim().is_empty(),
+            "credential environment value is empty"
+        );
+        Ok(value)
+    }
+
+    fn host(lease: &Lease) -> Result<&Host> {
+        lease.host.as_ref().context("lease has no host")
+    }
+
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        origin: &str,
+        token_env: &str,
+        path: &str,
+        body: Option<Value>,
+        missing_ok: bool,
+    ) -> Result<Option<T>> {
+        let timeout = if origin != self.github_origin && method == Method::GET {
+            10
+        } else {
+            150
+        };
+        self.request_bounded(method, origin, token_env, path, body, (missing_ok, timeout))
+            .await
+    }
+
+    async fn request_bounded<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        origin: &str,
+        token_env: &str,
+        path: &str,
+        body: Option<Value>,
+        policy: (bool, u64),
+    ) -> Result<Option<T>> {
+        let (missing_ok, timeout) = policy;
+        let github = origin == self.github_origin && !path.starts_with("/api/v1/");
+        let token = if github {
+            if let Some(app) = &self.app {
+                app.token(&self.client, &self.github_origin)
+                    .await
+                    .map_err(|_| RemoteFailure(FailureKind::NotSent))?
+            } else {
+                (self.secret_source)(token_env).map_err(|_| RemoteFailure(FailureKind::NotSent))?
+            }
+        } else {
+            (self.secret_source)(token_env).map_err(|_| RemoteFailure(FailureKind::NotSent))?
+        };
+        let mut request = self
+            .client
+            .request(
+                method.clone(),
+                format!("{}{path}", origin.trim_end_matches('/')),
+            )
+            .timeout(Duration::from_secs(timeout))
+            .bearer_auth(token);
+        if github {
+            request = request
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        // Never propagate response bodies, request URLs, headers, or credential-bearing specs.
+        let response = request.send().await.map_err(|error| {
+            RemoteFailure(if error.is_connect() || error.is_builder() {
+                FailureKind::NotSent
+            } else {
+                FailureKind::Ambiguous
+            })
+        })?;
+        if response.status() == StatusCode::NOT_FOUND && missing_ok {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS
+                && method == Method::POST
+                && path == "/v1/vms"
+                && is_husker_memory_refusal(response).await
+            {
+                return Err(RemoteFailure(FailureKind::HostMemoryPressure).into());
+            }
+            return Err(RemoteFailure(
+                if status.is_client_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                    && status != StatusCode::CONFLICT
+                {
+                    FailureKind::Rejected
+                } else {
+                    FailureKind::Ambiguous
+                },
+            )
+            .into());
+        }
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Ok(Some(response.json().await.map_err(|_| {
+            anyhow::anyhow!("invalid remote JSON response")
+        })?))
+    }
+
+    pub(crate) async fn husker<T: DeserializeOwned>(
+        &self,
+        l: &Lease,
+        method: Method,
+        suffix: &str,
+        body: Option<Value>,
+        missing_ok: bool,
+    ) -> Result<Option<T>> {
+        let h = Self::host(l)?;
+        // Native Windows reads include a PowerShell Direct authentication handshake.
+        let timeout = if method == Method::GET {
+            if h.backend == crate::config::HostBackend::HyperV {
+                90
+            } else {
+                10
+            }
+        } else {
+            150
+        };
+        self.request_bounded(
+            method,
+            &h.url,
+            &h.token_env,
+            &format!("/v1/vms/{}{suffix}", l.name),
+            body,
+            (missing_ok, timeout),
+        )
+        .await
+    }
+
+    fn repository_path(l: &Lease, suffix: &str) -> String {
+        format!("/repos/{}/actions/runners{suffix}", l.profile.repository)
+    }
+}
+
+// Utoipa represents the flattened create request with allOf and local references.
+// Bound reference traversal so malformed or recursive documents fail closed.
+fn schema_property(document: &Value, schema: &Value, property: &str, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    schema
+        .get("properties")
+        .and_then(|p| p.get(property))
+        .is_some()
+        || schema
+            .get("allOf")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| schema_property(document, part, property, depth + 1))
+            })
+        || schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(|pointer| document.pointer(pointer))
+            .is_some_and(|target| schema_property(document, target, property, depth + 1))
+}
+
+#[async_trait]
+impl Backend for HttpBackend {
+    async fn inventory(&self, host: &Host) -> Result<Vec<Vm>> {
+        self.request(
+            Method::GET,
+            &host.url,
+            &host.token_env,
+            "/v1/vms",
+            None,
+            false,
+        )
+        .await?
+        .context("empty VM inventory response")
+    }
+    async fn create_vm(&self, l: &Lease) -> Result<Vm> {
+        let h = Self::host(l)?;
+        let remaining = l.deadline.unwrap_or(0) - chrono::Utc::now().timestamp();
+        if remaining < 30 {
+            return Err(RemoteFailure(FailureKind::NotSent).into());
+        }
+        let mut body = json!({
+            "name": l.name, "owner": l.owner, "expires_after_secs": remaining,
+            "vcpu_count": l.profile.cpus, "mem_size_mib": l.profile.memory_mib,
+            "network": if l.profile.standalone() { "none" } else { "nat" }
+        });
+        // Husker's request selector describes Linux VMM choices only. Apple
+        // VZ is the Mac daemon's native backend, not an accepted `vmm` value.
+        if h.backend == crate::config::HostBackend::Firecracker {
+            body["vmm"] = json!(h.linux_vmm.api_name());
+        }
+        ensure!(
+            l.profile.compatible_with(h),
+            "incompatible guest and host platforms"
+        );
+        if let Some(deny) = &l.profile.public_egress_deny {
+            body["network"] = json!("public");
+            body["public_egress_deny"] = json!(deny);
+        }
+        if let Some(gitea) = &l.profile.gitea
+            && let Some(extra) = &gitea.egress_https
+        {
+            let origin = reqwest::Url::parse(&gitea.origin)?;
+            let host = origin.host_str().context("Gitea origin has no host")?;
+            let port = origin
+                .port_or_known_default()
+                .context("Gitea origin has no port")?;
+            let egress: Vec<_> = std::iter::once((host, port))
+                .chain(extra.iter().map(|host| (host.as_str(), 443)))
+                .map(|(host, port)| json!({"host": host, "port": port, "protocol": "tcp"}))
+                .collect();
+            body["network"] = json!("filtered");
+            body["egress"] = json!(egress);
+        }
+        if let Some(destinations) = &l.profile.egress_https {
+            let egress: Vec<_> = destinations
+                .iter()
+                .map(|host| json!({"host": host, "port": 443, "protocol": "tcp"}))
+                .collect();
+            body["network"] = json!("filtered");
+            body["egress"] = json!(egress);
+        }
+        match l.profile.os {
+            GuestOs::Macos => body["macos_image"] = json!(l.profile.macos_image),
+            GuestOs::Windows => body["windows_image"] = json!(l.profile.windows_image),
+            GuestOs::Linux => {
+                body["rootfs_path"] = json!(l.profile.rootfs);
+                body["kernel_path"] = json!(l.profile.kernel);
+                if let Some(initrd) = &l.profile.initrd {
+                    body["initrd_path"] = json!(initrd);
+                }
+            }
+        }
+        self.request(
+            Method::POST,
+            &h.url,
+            &h.token_env,
+            "/v1/vms",
+            Some(body),
+            false,
+        )
+        .await?
+        .context("empty VM creation response")
+    }
+
+    async fn vm(&self, l: &Lease) -> Result<Option<Vm>> {
+        let vm = self.husker(l, Method::GET, "", None, true).await?;
+        if vm.is_none() {
+            ensure!(
+                !self
+                    .inventory(Self::host(l)?)
+                    .await?
+                    .iter()
+                    .any(|v| v.name == l.name),
+                "VM route and successful host inventory disagree"
+            );
+        }
+        Ok(vm)
+    }
+
+    async fn preflight(&self, l: &Lease) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Output {
+            exit_code: i32,
+        }
+        let (os, arch) = match (l.profile.os, l.profile.architecture) {
+            (GuestOs::Linux, Architecture::X64) => ("Linux", "x86_64"),
+            (GuestOs::Linux, Architecture::Arm64) => ("Linux", "aarch64"),
+            (GuestOs::Macos, Architecture::Arm64) => ("Darwin", "arm64"),
+            (GuestOs::Windows, Architecture::X64) => ("Windows", "AMD64"),
+            _ => anyhow::bail!("unsupported guest platform"),
+        };
+        let preflight = if l.profile.standalone() {
+            format!("{PREFLIGHT}\ntest -x /usr/sbin/runuser\ntest -x /usr/bin/env")
+        } else if l.profile.gitea.is_some() {
+            format!("{PREFLIGHT}\n{}", crate::gitea::PREFLIGHT)
+        } else {
+            let platform = if l.profile.os == GuestOs::Macos {
+                MACOS_PREFLIGHT
+            } else {
+                LINUX_PREFLIGHT
+            };
+            format!("{PREFLIGHT}\n{GITHUB_PREFLIGHT}\n{platform}")
+        };
+        let output: Output = self.husker(l, Method::POST, "/exec", Some(json!({
+            "command": if l.profile.os == GuestOs::Windows { "fleet-windows-preflight" } else { "/bin/sh" },
+            "args": if l.profile.os == GuestOs::Windows { Vec::<String>::new() } else { vec!["-eu".into(), "-c".into(), preflight] },
+            "env": { "FLEET_USER": l.profile.runner_user, "FLEET_IMAGE": l.profile.image_marker,
+                "FLEET_OS": os, "FLEET_ARCH": arch },
+            "connect_timeout_secs": 5, "timeout_secs": 15
+        })), false).await?.context("empty preflight response")?;
+        if output.exit_code != 0 {
+            return Err(Unprovisioned::ImageCheck.into());
+        }
+        if l.profile.sandbox {
+            return Ok(());
+        }
+        if l.profile.direct {
+            ensure!(
+                self.find_job_session(l).await?.is_none(),
+                "direct job image must start with an empty session inventory"
+            );
+            return Ok(());
+        }
+        if l.profile.gitea.is_some() {
+            let repository = self.gitea_repository(&l.profile).await?;
+            ensure!(
+                repository.private && repository.actions_ready(),
+                "Gitea requires an active private repository"
+            );
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Repository {
+            private: bool,
+        }
+        let repository: Repository = self
+            .request(
+                Method::GET,
+                &self.github_origin,
+                &l.profile.github_token_env,
+                &format!("/repos/{}", l.profile.repository),
+                None,
+                false,
+            )
+            .await?
+            .context("empty repository metadata")?;
+        ensure!(
+            repository.private,
+            "initial pilot requires a private trusted repository"
+        );
+        Ok(())
+    }
+
+    async fn ready(&self, l: &Lease) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Ready {
+            ready: bool,
+        }
+        let ready: Ready = self
+            .husker(l, Method::GET, "/ready", None, false)
+            .await?
+            .context("empty guest readiness response")?;
+        Ok(ready.ready)
+    }
+
+    async fn jit(&self, l: &Lease) -> Result<Jit> {
+        if l.profile.gitea.is_some() {
+            return self.gitea_register(l).await;
+        }
+        self.request(
+            Method::POST,
+            &self.github_origin,
+            &l.profile.github_token_env,
+            &Self::repository_path(l, "/generate-jitconfig"),
+            Some(json!({
+                "name": l.name, "runner_group_id": 1, "labels": runner_labels(&l.profile.labels),
+                "work_folder": "_work"
+            })),
+            false,
+        )
+        .await?
+        .context("empty JIT response")
+    }
+
+    async fn launch(&self, l: &Lease, jit: &str) -> Result<Session> {
+        if l.profile.gitea.is_some() {
+            return self.husker(
+                l,
+                Method::POST,
+                "/session-submissions",
+                Some(json!({
+                    "idempotency_key": l.id,
+                    "command": "/usr/sbin/runuser",
+                    "args": ["-u", &l.profile.runner_user, "--", "/bin/sh", "-eu", "-c", crate::gitea::RUNNER_COMMAND],
+                    "env": { "FLEET_GITEA_REGISTRATION": jit },
+                    "connect_timeout_secs": 30,
+                    "timeout_secs": l.profile.lifetime_secs
+                })),
+                false,
+            )
+            .await?
+            .context("empty Gitea session response");
+        }
+        let (command, args) = match l.profile.os {
+            GuestOs::Windows => ("fleet-windows-runner", vec![]),
+            GuestOs::Linux => (
+                "/usr/sbin/runuser",
+                vec![
+                    "-u",
+                    l.profile.runner_user.as_str(),
+                    "--",
+                    "/bin/sh",
+                    "-eu",
+                    "-c",
+                    RUNNER_COMMAND,
+                ],
+            ),
+            GuestOs::Macos => (
+                "/usr/bin/sudo",
+                vec![
+                    "-n",
+                    "-H",
+                    "--preserve-env=ACTIONS_RUNNER_INPUT_JITCONFIG",
+                    "-u",
+                    l.profile.runner_user.as_str(),
+                    "--",
+                    "/bin/sh",
+                    "-eu",
+                    "-c",
+                    RUNNER_COMMAND,
+                ],
+            ),
+        };
+        self.husker(
+            l,
+            Method::POST,
+            "/session-submissions",
+            Some(json!({
+                "idempotency_key": l.id,
+                "command": command,
+                "args": args,
+                "env": { "ACTIONS_RUNNER_INPUT_JITCONFIG": jit, "FLEET_USER": l.profile.runner_user },
+                "connect_timeout_secs": 30, "timeout_secs": l.profile.lifetime_secs
+            })),
+            false,
+        )
+        .await?
+        .context("empty session response")
+    }
+
+    async fn session(&self, l: &Lease) -> Result<Session> {
+        let id = l.session_id.as_deref().context("missing session ID")?;
+        // Never interpolate an unvalidated remote-provided path component.
+        uuid::Uuid::parse_str(id).context("invalid session ID")?;
+        self.husker(l, Method::GET, &format!("/sessions/{id}"), None, false)
+            .await?
+            .context("empty session response")
+    }
+
+    async fn launch_job(&self, l: &Lease) -> Result<Session> {
+        // A direct job is one command in a leased guest, keyed by its lease.
+        let request = crate::sandbox::ExecRequest {
+            key: l.id.clone(),
+            command: l.command.clone().context("missing direct command")?,
+            working_dir: None,
+            env: Default::default(),
+            timeout_secs: l
+                .command_timeout_secs
+                .context("missing direct command timeout")?,
+        };
+        Ok(self.guest_exec(l, &request).await?)
+    }
+
+    async fn find_job_session(&self, l: &Lease) -> Result<Option<Session>> {
+        // The VM is dedicated to this lease. Image preflight uses a
+        // synchronous exec and creates no detached session.
+        let mut sessions: Vec<Session> = self
+            .husker(l, Method::GET, "/sessions", None, false)
+            .await?
+            .context("empty session inventory")?;
+        ensure!(sessions.len() <= 1, "unexpected sessions on direct job VM");
+        Ok(sessions.pop())
+    }
+
+    async fn collect_job(&self, l: &Lease, session: &Session) -> Result<JobResult> {
+        const MAX_ENCODED_BYTES: usize = 128 * 1024;
+        const MAX_EVENTS: usize = 1024;
+        let mut result = JobResult {
+            state: session.state.clone(),
+            exit_code: session.exit_code,
+            events: Vec::new(),
+            output_truncated: Some(false),
+        };
+        let mut remaining = MAX_ENCODED_BYTES;
+        let mut cursor = 0u64;
+        loop {
+            let page = self.guest_exec_page(l, &session.id, cursor).await?;
+            ensure!(&page.exec == session, "session changed after it ended");
+            if page.output_truncated {
+                result.output_truncated = Some(true);
+            }
+            for event in page.events {
+                if event.data.len() > remaining || result.events.len() == MAX_EVENTS {
+                    result.output_truncated = Some(true);
+                    return Ok(result);
+                }
+                remaining -= event.data.len();
+                result.events.push(event);
+            }
+            cursor = page.next_cursor;
+            if !page.has_more {
+                return Ok(result);
+            }
+        }
+    }
+
+    async fn destroy_vm(&self, l: &Lease) -> Result<()> {
+        let _: Option<Value> = self.husker(l, Method::DELETE, "", None, true).await?;
+        Ok(())
+    }
+
+    async fn runners(&self, l: &Lease) -> Result<Vec<Runner>> {
+        if l.profile.gitea.is_some() {
+            return self.gitea_runners(&l.profile).await;
+        }
+        #[derive(Deserialize)]
+        struct Page {
+            runners: Vec<Runner>,
+            total_count: u64,
+        }
+        let suffix = format!("?name={}&per_page=100", l.name);
+        let response: Page = self
+            .request(
+                Method::GET,
+                &self.github_origin,
+                &l.profile.github_token_env,
+                &Self::repository_path(l, &suffix),
+                None,
+                false,
+            )
+            .await?
+            .context("empty runner list")?;
+        ensure!(
+            response.total_count <= 100 && response.runners.len() as u64 >= response.total_count,
+            "incomplete name-filtered runner lookup"
+        );
+        Ok(response.runners)
+    }
+
+    async fn runner(&self, l: &Lease, id: u64) -> Result<Option<Runner>> {
+        if l.profile.gitea.is_some() {
+            return self
+                .gitea_request(
+                    &l.profile,
+                    Method::GET,
+                    &format!("/actions/runners/{id}"),
+                    true,
+                )
+                .await;
+        }
+        self.request(
+            Method::GET,
+            &self.github_origin,
+            &l.profile.github_token_env,
+            &Self::repository_path(l, &format!("/{id}")),
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn delete_runner(&self, l: &Lease, id: u64) -> Result<()> {
+        if l.profile.gitea.is_some() {
+            let _: Option<Value> = self
+                .gitea_request(
+                    &l.profile,
+                    Method::DELETE,
+                    &format!("/actions/runners/{id}"),
+                    true,
+                )
+                .await?;
+            return Ok(());
+        }
+        let _: Option<Value> = self
+            .request(
+                Method::DELETE,
+                &self.github_origin,
+                &l.profile.github_token_env,
+                &Self::repository_path(l, &format!("/{id}")),
+                None,
+                true,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+pub(crate) fn runner_labels(custom: &[String]) -> Vec<String> {
+    // JIT accepts explicit labels. Avoid generic labels that could attract jobs
+    // intended for another runner while a fleet listener waits for its one job.
+    custom.to_vec()
+}
+
+const PREFLIGHT: &str = r#"
+test "$(id -u)" -eq 0
+test "$(uname -s)" = "$FLEET_OS"
+test "$(uname -m)" = "$FLEET_ARCH"
+test "$(cat /etc/runner-fleet-image)" = "$FLEET_IMAGE"
+test "$(id -u "$FLEET_USER")" -ne 0
+"#;
+
+const GITHUB_PREFLIGHT: &str = r#"
+test -x /opt/actions-runner/run.sh
+test ! -e /opt/actions-runner/.runner
+test ! -e /opt/actions-runner/.credentials
+test ! -e /opt/actions-runner/.credentials_rsaparams
+"#;
+
+const LINUX_PREFLIGHT: &str = r#"
+test -x /usr/sbin/runuser
+/usr/sbin/runuser -u "$FLEET_USER" -- test -w /opt/actions-runner
+"#;
+
+const MACOS_PREFLIGHT: &str = r#"
+test -x /usr/bin/sudo
+/usr/bin/sudo -n -H -u "$FLEET_USER" -- /bin/test -w /opt/actions-runner
+"#;
+
+const RUNNER_COMMAND: &str = "cd /opt/actions-runner; exec ./run.sh";

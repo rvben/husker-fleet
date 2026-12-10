@@ -1,0 +1,44 @@
+# Add to the central inventory; keep GitHub admission manual until acceptance.
+# Paths contain pinned, clean artifacts on each Pi.
+# Both daemons report backend=firecracker; linux_vmm selects QEMU per request.
+[[hosts]]
+id = "arm-a"
+url = "http://127.0.0.1:47777"
+token_env = "FLEET_ARM_A_HUSKER_TOKEN"
+backend = "firecracker"
+linux_vmm = "qemu"
+architecture = "arm64"
+slots = 1
+cpus = 2
+memory_mib = 3072
+
+[[hosts]]
+id = "arm-b"
+url = "http://127.0.0.1:57777"
+token_env = "FLEET_ARM_B_HUSKER_TOKEN"
+backend = "firecracker"
+linux_vmm = "qemu"
+architecture = "arm64"
+slots = 1
+cpus = 2
+memory_mib = 3072
+
+[[profiles]]
+id = "pi-arm64-smoke"
+repository = "example/private-pilot"
+github_token_env = "FLEET_GITHUB_TOKEN"
+hosts = ["arm-a", "arm-b"]
+os = "linux"
+architecture = "arm64"
+rootfs = "/var/lib/husker/images/fleet-arm64.ext4"
+# Shared Debian cloud 4K guest kernel; host kernels use 4K/16K pages.
+kernel = "/var/lib/husker/kernels/fleet-arm64/Image"
+initrd = "/var/lib/husker/kernels/fleet-arm64/initramfs"
+cpus = 2
+memory_mib = 3072
+lifetime_secs = 1800
+labels = ["fleet-linux-arm64"]
+runner_user = "runner"
+image_marker = "fleet-linux-v2"
+# Keep manual until each host passes acceptance independently.
+automatic = false

@@ -1,0 +1,33 @@
+[[hosts]]
+id = "gitea-linux"
+url = "http://127.0.0.1:37777"
+token_env = "FLEET_WORKER_TOKEN"
+slots = 1
+cpus = 2
+memory_mib = 3072
+
+[[profiles]]
+id = "homelab-ci"
+repository = "example/homelab"
+hosts = ["gitea-linux"]
+rootfs = "/var/lib/husker/images/gitea-runner-x64/rootfs.ext4"
+kernel = "/var/lib/husker/images/gitea-runner-x64/vmlinux"
+initrd = "/var/lib/husker/images/gitea-runner-x64/initrd.gz"
+cpus = 2
+memory_mib = 3072
+lifetime_secs = 1800
+labels = ["fleet-gitea-homelab"]
+runner_user = "runner"
+image_marker = "gitea-runner-x64"
+automatic = true
+
+[profiles.gitea]
+origin = "https://gitea.example.com"
+# Optional controller-only HTTP API through an authenticated local tunnel.
+# api_origin = "http://127.0.0.1:18481"
+api_token_env = "FLEET_GITEA_API_TOKEN"
+registration_token_env = "FLEET_GITEA_REGISTRATION_TOKEN"
+registrar = "/usr/local/bin/gitea-runner"
+job_image = "docker.io/library/python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c"
+# Gitea is included automatically. Add the HTTPS destinations the image and job need.
+egress_https = ["registry-1.docker.io", "auth.docker.io"]

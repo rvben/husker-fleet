@@ -1,0 +1,5 @@
+/target
+/windows-worker/target
+/state/
+/fleet.toml
+/.env

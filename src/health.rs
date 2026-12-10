@@ -1,0 +1,461 @@
+//! Local operational reports. No network calls, credentials, or remote mutations.
+use crate::{config::Config, store::Store};
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Serialize)]
+pub struct Alert {
+    pub code: &'static str,
+    pub target: String,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub observed_at: i64,
+    pub status: &'static str,
+    pub alerts: Vec<Alert>,
+    pub discovery: Value,
+    pub monitor: Value,
+    pub issues: Vec<crate::store::Lease>,
+    pub phases: BTreeMap<String, usize>,
+    pub outcomes: BTreeMap<String, usize>,
+    pub oldest_queue_seconds: i64,
+    /// Unfinished sandboxes by the state their clients see.
+    pub sandboxes: BTreeMap<&'static str, usize>,
+    /// Retained sandboxes that never became ready, by failure code.
+    pub sandbox_failures: BTreeMap<String, usize>,
+    pub hosts: Vec<Capacity>,
+    pub timings: BTreeMap<&'static str, Timing>,
+}
+
+#[derive(Serialize)]
+pub struct Capacity {
+    pub host: String,
+    pub drained: bool,
+    pub reachable: Option<bool>,
+    pub slots_used: usize,
+    pub slots_total: u32,
+    pub cpus_used: u64,
+    pub cpus_total: u32,
+    pub memory_mib_used: u64,
+    pub memory_mib_total: u32,
+}
+
+#[derive(Default, Serialize)]
+pub struct Timing {
+    pub count: usize,
+    pub sum_seconds: u64,
+    pub p50_seconds: u64,
+    pub p95_seconds: u64,
+    pub max_seconds: u64,
+}
+
+fn age(now: i64, timestamp: Option<i64>) -> Option<i64> {
+    timestamp
+        .filter(|t| *t > 0 && *t <= now.saturating_add(60))
+        .map(|t| now.saturating_sub(t).max(0))
+}
+
+fn timing(mut samples: Vec<u64>) -> Timing {
+    samples.sort_unstable();
+    let n = samples.len();
+    if n == 0 {
+        return Timing::default();
+    }
+    Timing {
+        count: n,
+        sum_seconds: samples.iter().sum(),
+        p50_seconds: samples[(n * 50).div_ceil(100) - 1],
+        p95_seconds: samples[(n * 95).div_ceil(100) - 1],
+        max_seconds: samples[n - 1],
+    }
+}
+
+pub fn report(store: &Store, now: i64) -> Result<Report> {
+    store.consistent_read(|store| build_report(store, now))
+}
+
+fn build_report(store: &Store, now: i64) -> Result<Report> {
+    let discovery = store.observations()?;
+    let monitor = store.observations_with_prefix("monitor:")?;
+    let inventory: Option<Config> = store
+        .observation_value("controller:last_valid_inventory")?
+        .map(serde_json::from_value)
+        .transpose()?;
+    let leases = store.all()?;
+    let webhook_hints = store.webhook_hints()?;
+    let mut alerts = Vec::new();
+    let mut alert = |code, target: &str| {
+        alerts.push(Alert {
+            code,
+            target: target.into(),
+        })
+    };
+    if webhook_hints
+        .iter()
+        .any(|hint| now.saturating_sub(hint.pending_since) > 300)
+    {
+        alert("webhook_refresh_stale", "webhook");
+    }
+    let controller = &monitor["monitor:controller"];
+    let cadence = controller["interval_secs"]
+        .as_i64()
+        .unwrap_or(5)
+        .clamp(1, 300);
+    if age(now, controller["observed_at"].as_i64()).is_none_or(|a| a > 300.max(cadence * 2 + 30)) {
+        alert("controller_heartbeat_stale", "controller");
+    }
+    if controller["admissions_enabled"] == false {
+        alert("admissions_disabled", "controller");
+    }
+    let automatic = controller["discover"].as_bool().unwrap_or_else(|| {
+        inventory.as_ref().is_some_and(|c| {
+            c.repository_discovery.is_some() || c.profiles.iter().any(|p| p.automatic)
+        })
+    });
+    if inventory.is_none() {
+        alert("inventory_not_observed", "controller");
+    }
+    if automatic && discovery["discovery:catalog"].is_null() {
+        alert("discovery_not_observed", "catalog");
+    }
+    if automatic && let Some(ids) = discovery["discovery:catalog"]["profile_ids"].as_array() {
+        for id in ids.iter().filter_map(Value::as_str) {
+            if discovery[format!("discovery:{id}")].is_null() {
+                alert("discovery_not_observed", id);
+            }
+        }
+    }
+    if let Some(observations) = discovery.as_object() {
+        for (key, value) in observations {
+            if !automatic && key != "discovery:configuration" {
+                continue;
+            }
+            if key != "discovery:catalog"
+                && key != "discovery:configuration"
+                && let Some(ids) = discovery["discovery:catalog"]["profile_ids"].as_array()
+                && !ids
+                    .iter()
+                    .any(|id| id.as_str() == key.strip_prefix("discovery:"))
+            {
+                continue;
+            }
+            if !value["issue"].is_null() {
+                alert("discovery_issue", key);
+            }
+            if automatic
+                && age(now, value["observed_at"].as_i64())
+                    .is_none_or(|a| a > 600.max(cadence * 2 + 360))
+            {
+                alert("discovery_stale", key);
+            }
+        }
+    }
+    let mut phases = BTreeMap::new();
+    let mut outcomes = BTreeMap::new();
+    let mut oldest_queue_seconds = 0;
+    let mut sandboxes = BTreeMap::new();
+    let mut sandbox_failures = BTreeMap::new();
+    for lease in &leases {
+        if lease.profile.sandbox {
+            if !lease.terminal() {
+                *sandboxes.entry(lease.sandbox_state(now)).or_default() += 1;
+            } else if let Some(failure) = &lease.failure {
+                *sandbox_failures.entry(failure.clone()).or_default() += 1;
+            }
+        }
+        *phases.entry(lease.phase.clone()).or_default() += 1;
+        if lease.terminal() {
+            *outcomes
+                .entry(lease.outcome.clone().unwrap_or_else(|| "unknown".into()))
+                .or_default() += 1;
+            if age(now, lease.finished_at).is_some_and(|a| a <= 900)
+                && matches!(lease.outcome.as_deref(), Some("failed" | "runner_failed"))
+            {
+                alert("recent_runner_failure", &lease.id);
+            }
+            continue;
+        }
+        if lease.phase == "queued" && !lease.cancelled {
+            if let Some(waiting) = age(now, Some(lease.enqueued_at)) {
+                oldest_queue_seconds = oldest_queue_seconds.max(waiting);
+                if waiting > 900 {
+                    alert("queue_wait_exceeded", &lease.id);
+                }
+            } else {
+                alert("queue_age_unknown", &lease.id);
+            }
+        }
+        if lease.deadline.is_some_and(|d| now > d.saturating_add(120)) {
+            alert("expired_lease_not_cleaned", &lease.id);
+        }
+        if lease.phase == "cleaning"
+            && age(
+                now,
+                lease
+                    .phase_changed_at
+                    .or(lease.failed_at)
+                    .or(lease.deadline)
+                    .or(Some(lease.enqueued_at)),
+            )
+            .is_some_and(|a| a > 120)
+        {
+            alert("cleanup_stalled", &lease.id);
+        }
+        if lease.phase == "reserved" && age(now, lease.reserved_at).is_some_and(|a| a > 120) {
+            alert("reservation_stalled", &lease.id);
+        }
+        if lease.create_uncertain || lease.registration_uncertain {
+            // Intent flags are normal briefly during remote I/O, but not for minutes.
+            if age(now, lease.phase_changed_at).is_none_or(|a| a > 120) {
+                alert("ambiguous_operation", &lease.id);
+            }
+        }
+        if lease.issue.as_deref().is_some_and(|i| {
+            !matches!(
+                i,
+                "guest_booting" | "guest_readiness_unavailable" | "demand_revalidation_pending"
+            )
+        }) {
+            alert("lease_issue", &lease.id);
+        }
+    }
+    let mut hosts = Vec::new();
+    if let Some(config) = inventory {
+        for host in config.hosts {
+            let observation = &monitor[format!("monitor:host:{}", host.id)];
+            let fresh = age(now, observation["observed_at"].as_i64())
+                .is_some_and(|a| a <= 120.max(cadence * 2 + 30));
+            let reachable = fresh.then(|| observation["reachable"].as_bool()).flatten();
+            let drained = store.drained(&host.id)?;
+            if !drained {
+                match reachable {
+                    None => alert("host_observation_stale", &host.id),
+                    Some(false) => alert("host_unreachable", &host.id),
+                    Some(true) => {}
+                }
+            }
+            let held: Vec<_> = leases
+                .iter()
+                .filter(|l| !l.terminal() && l.host.as_ref().is_some_and(|h| h.id == host.id))
+                .collect();
+            let capacity = Capacity {
+                host: host.id.clone(),
+                drained,
+                reachable,
+                slots_used: held.len(),
+                slots_total: host.slots,
+                cpus_used: held.iter().map(|l| u64::from(l.profile.cpus)).sum(),
+                cpus_total: host.cpus,
+                memory_mib_used: held.iter().map(|l| u64::from(l.profile.memory_mib)).sum(),
+                memory_mib_total: host.memory_mib,
+            };
+            if capacity.slots_used > capacity.slots_total as usize
+                || capacity.cpus_used > u64::from(capacity.cpus_total)
+                || capacity.memory_mib_used > u64::from(capacity.memory_mib_total)
+            {
+                alert("host_budget_exceeded", &host.id);
+            }
+            hosts.push(capacity);
+        }
+    }
+    let samples = |select: fn(&crate::store::Lease) -> Option<(i64, i64)>| {
+        leases
+            .iter()
+            .filter_map(select)
+            .filter_map(|(a, b)| (a > 0 && b >= a).then_some(b.saturating_sub(a) as u64))
+            .collect()
+    };
+    let timings = BTreeMap::from([
+        (
+            "enqueue_to_reservation",
+            timing(samples(|l| Some((l.enqueued_at, l.reserved_at?)))),
+        ),
+        (
+            "vm_create_to_listener",
+            timing(samples(|l| {
+                Some((
+                    l.deadline? - i64::from(l.profile.lifetime_secs),
+                    l.running_since?,
+                ))
+            })),
+        ),
+        (
+            "sandbox_request_to_ready",
+            timing(samples(|l| {
+                l.profile
+                    .sandbox
+                    .then_some((l.enqueued_at, l.running_since?))
+            })),
+        ),
+    ]);
+    Ok(Report {
+        observed_at: now,
+        status: if alerts.is_empty() { "ok" } else { "degraded" },
+        alerts,
+        discovery,
+        monitor,
+        issues: leases
+            .into_iter()
+            .filter(|l| !l.terminal() && l.issue.is_some())
+            .collect(),
+        phases,
+        outcomes,
+        oldest_queue_seconds,
+        sandboxes,
+        sandbox_failures,
+        hosts,
+        timings,
+    })
+}
+
+fn label(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    )
+}
+
+pub fn metrics(report: &Report) -> String {
+    // Group each metric family and declare its type for strict text parsers.
+    let mut families: BTreeMap<&str, (&str, Vec<String>)> = BTreeMap::new();
+    let mut add = |family, kind, sample| {
+        families
+            .entry(family)
+            .or_insert_with(|| (kind, Vec::new()))
+            .1
+            .push(sample);
+    };
+    for (name, value) in [
+        ("runner_fleet_healthy", i64::from(report.alerts.is_empty())),
+        (
+            "runner_fleet_snapshot_timestamp_seconds",
+            report.observed_at,
+        ),
+        ("runner_fleet_alerts", report.alerts.len() as i64),
+        (
+            "runner_fleet_oldest_queue_seconds",
+            report.oldest_queue_seconds,
+        ),
+    ] {
+        add(name, "gauge", format!("{name} {value}"));
+    }
+    let mut phases = report.phases.clone();
+    for phase in [
+        "queued",
+        "reserved",
+        "creating",
+        "booted",
+        "registering",
+        "starting",
+        "running",
+        "cleaning",
+        "finished",
+    ] {
+        phases.entry(phase.into()).or_default();
+    }
+    for (phase, count) in phases {
+        add(
+            "runner_fleet_leases",
+            "gauge",
+            format!("runner_fleet_leases{{phase={}}} {count}", label(&phase)),
+        );
+    }
+    for (outcome, count) in &report.outcomes {
+        add(
+            "runner_fleet_finished_leases",
+            "gauge",
+            format!(
+                "runner_fleet_finished_leases{{outcome={}}} {count}",
+                label(outcome)
+            ),
+        );
+    }
+    for state in ["queued", "starting", "ready", "ending"] {
+        let count = report.sandboxes.get(state).copied().unwrap_or(0);
+        add(
+            "runner_fleet_sandboxes",
+            "gauge",
+            format!("runner_fleet_sandboxes{{state={}}} {count}", label(state)),
+        );
+    }
+    for (failure, count) in &report.sandbox_failures {
+        add(
+            "runner_fleet_sandbox_failures",
+            "gauge",
+            format!(
+                "runner_fleet_sandbox_failures{{failure={}}} {count}",
+                label(failure)
+            ),
+        );
+    }
+    for host in &report.hosts {
+        let labels = format!("host={}", label(&host.host));
+        for (name, value) in [
+            ("runner_fleet_host_slots_reserved", host.slots_used as u64),
+            (
+                "runner_fleet_host_slots_budget",
+                u64::from(host.slots_total),
+            ),
+            ("runner_fleet_host_cpus_reserved", host.cpus_used),
+            ("runner_fleet_host_cpus_budget", u64::from(host.cpus_total)),
+            (
+                "runner_fleet_host_memory_mib_reserved",
+                host.memory_mib_used,
+            ),
+            (
+                "runner_fleet_host_memory_mib_budget",
+                u64::from(host.memory_mib_total),
+            ),
+            ("runner_fleet_host_drained", u64::from(host.drained)),
+            (
+                "runner_fleet_host_observation_fresh",
+                u64::from(host.reachable.is_some()),
+            ),
+            (
+                "runner_fleet_host_reachable",
+                u64::from(host.reachable == Some(true)),
+            ),
+        ] {
+            add(name, "gauge", format!("{name}{{{labels}}} {value}"));
+        }
+    }
+    for (stage, timing) in &report.timings {
+        let labels = format!("stage={}", label(stage));
+        let family = "runner_fleet_lifecycle_seconds";
+        add(
+            family,
+            "summary",
+            format!("{family}_count{{{labels}}} {}", timing.count),
+        );
+        add(
+            family,
+            "summary",
+            format!("{family}_sum{{{labels}}} {}", timing.sum_seconds),
+        );
+        if timing.count > 0 {
+            for (quantile, value) in [("0.5", timing.p50_seconds), ("0.95", timing.p95_seconds)] {
+                add(
+                    family,
+                    "summary",
+                    format!("{family}{{{labels},quantile=\"{quantile}\"}} {value}"),
+                );
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for (name, (kind, samples)) in families {
+        lines.push(format!(
+            "# HELP {name} Local Huskrelay operational snapshot."
+        ));
+        lines.push(format!("# TYPE {name} {kind}"));
+        lines.extend(samples);
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}

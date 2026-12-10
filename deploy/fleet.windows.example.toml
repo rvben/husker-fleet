@@ -1,0 +1,25 @@
+[[hosts]]
+id = "windows-worker"
+url = "http://127.0.0.1:27779"
+token_env = "FLEET_WINDOWS_WORKER_TOKEN"
+backend = "hyper_v"
+architecture = "x64"
+slots = 1
+cpus = 2
+memory_mib = 4096
+
+[[profiles]]
+id = "windows-pilot"
+repository = "example/private-pilot"
+github_token_env = "FLEET_GITHUB_TOKEN"
+hosts = ["windows-worker"]
+os = "windows"
+architecture = "x64"
+windows_image = "fleet-windows-v1"
+cpus = 2
+memory_mib = 4096
+lifetime_secs = 3600
+labels = ["fleet-windows-x64"]
+runner_user = "runner"
+image_marker = "fleet-windows-v1"
+automatic = true

@@ -1,0 +1,38 @@
+# Central inventory example; placeholders, not enrolled machines.
+# Both Macs run Husker's Apple VZ backend with an independently prepared,
+# unregistered macOS runner image named fleet-macos-v1.
+[[hosts]]
+id = "mac-a"
+url = "http://127.0.0.1:27777"
+token_env = "FLEET_MAC_A_TOKEN"
+backend = "apple_vz"
+architecture = "arm64"
+slots = 1
+cpus = 4
+memory_mib = 8192
+
+[[hosts]]
+id = "mac-b"
+url = "http://127.0.0.1:37777"
+token_env = "FLEET_MAC_B_TOKEN"
+backend = "apple_vz"
+architecture = "arm64"
+slots = 1
+cpus = 4
+memory_mib = 8192
+
+[[profiles]]
+id = "macos-arm64"
+repository = "example/pilot"
+github_token_env = "FLEET_GITHUB_TOKEN"
+hosts = ["mac-a", "mac-b"]
+os = "macos"
+architecture = "arm64"
+macos_image = "fleet-macos-v1"
+cpus = 4
+memory_mib = 8192
+lifetime_secs = 3600
+labels = ["fleet-macos-arm64"]
+runner_user = "runner"
+image_marker = "fleet-macos-v1"
+automatic = true

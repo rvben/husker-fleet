@@ -1,0 +1,69 @@
+# Copy to fleet.toml. These are placeholders, not live infrastructure.
+# Use a private authenticated SSH tunnel to each loopback-only Husker daemon.
+[[hosts]]
+id = "linux-pilot"
+url = "http://127.0.0.1:17777"
+token_env = "FLEET_HUSKER_TOKEN"
+slots = 1
+cpus = 2
+memory_mib = 3072
+
+[[profiles]]
+id = "linux-smoke"
+repository = "example/pilot"
+github_token_env = "FLEET_GITHUB_TOKEN"
+hosts = ["linux-pilot"]
+rootfs = "/var/lib/husker/images/fleet-pilot.ext4"
+kernel = "/var/lib/husker/kernels/vmlinux"
+# Pin the matching initramfs when the kernel has modular network/vsock drivers.
+initrd = "/var/lib/husker/kernels/initramfs-x86_64-virt.gz"
+cpus = 2
+memory_mib = 3072
+lifetime_secs = 1800
+labels = ["fleet-pilot-linux"]
+runner_user = "runner"
+image_marker = "fleet-linux-v1"
+
+# Only for a purpose-built delivery profile on an isolated Linux worker.
+# Set all of the site's public WAN addresses. This address is an example.
+# public_egress_deny = ["203.0.113.42"]
+
+# To run direct jobs on the same host, uncomment and prepare this profile:
+# [[profiles]]
+# id = "linux-inventory"
+# direct = true
+# hosts = ["linux-pilot"]
+# rootfs = "/var/lib/husker/images/fleet-direct.ext4"
+# kernel = "/var/lib/husker/kernels/vmlinux"
+# initrd = "/var/lib/husker/kernels/initramfs-x86_64-virt.gz"
+# cpus = 1
+# memory_mib = 512
+# lifetime_secs = 300
+# runner_user = "job"
+# image_marker = "fleet-direct-v1"
+
+## To lease sandboxes through the API, uncomment and prepare this profile and
+## client. Without egress_https the guest has no network. For routed public
+## IPv4 set public_egress_deny to the site WAN addresses to exclude instead.
+## With renew_secs a sandbox ends when its client has not renewed it for that
+## long; leave it out to keep every sandbox for its whole lifetime.
+# [[profiles]]
+# id = "agent-box"
+# sandbox = true
+# hosts = ["linux-pilot"]
+# rootfs = "/var/lib/husker/images/fleet-sandbox.ext4"
+# kernel = "/var/lib/husker/kernels/vmlinux"
+# initrd = "/var/lib/husker/kernels/initramfs-x86_64-virt.gz"
+# cpus = 1
+# memory_mib = 1024
+# lifetime_secs = 3600
+# renew_secs = 300
+# runner_user = "agent"
+# image_marker = "fleet-sandbox-v1"
+# egress_https = ["api.example.com"]
+#
+# [[api_clients]]
+# id = "agents"
+# token_env = "FLEET_API_TOKEN_AGENTS"
+# profiles = ["agent-box"]
+# max_sandboxes = 4

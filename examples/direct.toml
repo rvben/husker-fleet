@@ -1,0 +1,22 @@
+# The URL belongs to the controller. Boot asset paths belong to the Linux worker.
+[[hosts]]
+id = "linux"
+url = "http://127.0.0.1:7777"
+token_env = "HUSKRELAY_WORKER_TOKEN"
+slots = 1
+cpus = 2
+memory_mib = 1024
+
+[[profiles]]
+id = "first-job"
+direct = true
+hosts = ["linux"]
+rootfs = "/var/lib/husker/images/huskrelay-direct.ext4"
+kernel = "/var/lib/husker/kernels/vmlinux"
+# Set initrd if the guest kernel loads drivers from an initramfs.
+# initrd = "/var/lib/husker/kernels/initramfs"
+cpus = 1
+memory_mib = 512
+lifetime_secs = 300
+runner_user = "job"
+image_marker = "huskrelay-direct-v1"

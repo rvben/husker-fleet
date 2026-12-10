@@ -1,0 +1,81 @@
+# Huskrelay
+
+Huskrelay schedules disposable virtual machines across a pool of workers. Use it to run a command in a fresh Linux guest, lease a sandbox over HTTP, or give a CI job a single-use runner. All three workloads share the same host limits for slots, CPUs and memory. [Husker](https://github.com/rvben/husker) provides the Linux and macOS VM runtime.
+
+A controller on Linux or macOS keeps the queue in SQLite. An inventory describes what each host can run and which images each workload can use. The controller places queued work when capacity becomes available, records the outcome and cleans up the guest. Husker enforces a hard expiry on each guest. The Hyper-V companion uses an independent scheduled expiry task.
+
+## Run your first job
+
+From a source checkout, install the CLI with Rust and Cargo. The repository pins its toolchain for rustup.
+
+```sh
+cargo install --locked --path .
+cp examples/direct.toml fleet.toml
+huskrelay --config fleet.toml check
+```
+
+The example describes one x64 Linux worker and a profile named `first-job`. You can explore the queue without a worker or credentials. To run the job on a real worker, first adjust the image paths and worker endpoint in `fleet.toml` as described below. Each submission saves its profile in the ledger.
+
+Initialize a new ledger in a private directory. The state path must be absolute. Keep this terminal open for reading the result.
+
+```sh
+state=$(mktemp -d)
+huskrelay --state "$state" init
+huskrelay --state "$state" status
+huskrelay --state "$state" --config fleet.toml submit first-job --key hello -- /bin/uname -s
+huskrelay --state "$state" status
+```
+
+The first status prints `[]`. Submission prints a JSON lease containing its `id`. The next status shows the queued job. Repeating the same submission with the same key returns the same lease. Commands and arguments are stored in the ledger, so keep secrets out of them.
+
+### Execute on a Linux worker
+
+Use a Husker daemon with Firecracker, KVM, a bootable x64 Linux root filesystem and a matching kernel. The daemon must support hard expiry, readiness and guest session submissions. Point the example's `url` at its authenticated loopback listener or a local SSH tunnel. Supply its bearer token through `HUSKRELAY_WORKER_TOKEN` in the controller environment.
+
+Prepare a trusted, unmounted ext4 root filesystem on the Linux worker. It needs a working init system, a compatible Husker guest agent, util-linux and the executable you intend to run. The helper creates the job account and writes the image marker to a new copy. Supply the trusted source image's expected SHA-256 digest and an output path whose parent directory already exists.
+
+```sh
+sudo deploy/prepare-sandbox-image.sh "$SOURCE_EXT4" "$SOURCE_SHA256" \
+  /var/lib/husker/images/huskrelay-direct.ext4 huskrelay-direct-v1 job
+```
+
+Set `rootfs`, `kernel` and, if needed, `initrd` to the absolute paths visible to the daemon. If you changed the profile after queuing the example, cancel the queued lease with `huskrelay --state "$state" cancel LEASE_ID` and submit again with a fresh request key.
+
+From the terminal holding the state variable, check the worker and start the controller. Set `WORKER_TOKEN_FILE` to your protected local copy of the daemon token. The probe reads the worker's capabilities. The live controller boots the guest and executes the queued command.
+
+```sh
+export HUSKRELAY_WORKER_TOKEN="$(cat "$WORKER_TOKEN_FILE")"
+huskrelay --config fleet.toml probe
+huskrelay --config fleet.toml --state "$state" run --live &
+controller_pid=$!
+```
+
+Read `status` until the lease reaches `finished`. Replace `LEASE_ID` with the submission's `id`.
+
+```sh
+huskrelay --state "$state" status
+huskrelay --state "$state" job-result LEASE_ID
+kill "$controller_pid"
+```
+
+A successful run reports `exit_code: 0`. The output events carry base64-encoded bytes. For `/bin/uname -s`, the guest writes `Linux` followed by a newline. A job that expired before the worker returned a result can have only a lease outcome in `status`.
+
+## Sandboxes and CI
+
+- **Linux sandboxes.** Configure a sandbox profile and an API client with a token, profile allowlist and lease quota. Run `huskrelay api` and the live controller against the same inventory and ledger. Clients use `huskrelay sandbox create`, `exec`, `cp` and `rm`. Run `huskrelay sandbox schema` for machine-readable commands and exit codes. The guest VM is the isolation boundary. [Example inventory](fleet.example.toml)
+- **GitHub Actions.** Configure a repository-scoped profile, guest image and runner labels. The controller registers a single-use runner. With automatic profiles and `run --live --discover`, queued jobs in configured private repositories can trigger provisioning. Examples cover Linux, Apple Virtualization on ARM64 macOS and the companion Hyper-V worker on Windows. [GitHub App](deploy/fleet.app.example.toml) · [macOS](deploy/fleet.macos.example.toml) · [Windows](deploy/fleet.windows.example.toml)
+- **Gitea Actions.** Configure the Gitea origin, repository, API and registration token variables, and controller-side registrar executable. Jobs run in a disposable Linux guest. [Gitea inventory](deploy/fleet.gitea.example.toml)
+
+On a Windows worker, place `hyperv-worker.ps1`, `powershell-broker.ps1` and `guest-job.ps1` beside `huskrelay-windows-worker.exe`. The worker takes an absolute path to its local JSON configuration and listens on loopback. Provision a separate scheduled task that runs `hyperv-worker.ps1 -Config CONFIG.json -Operation expire` at startup and every minute under the worker's service identity. Verify expiry with the controller stopped before admitting jobs. [Worker implementation](windows-worker/src/main.rs) · [Host and guest scripts](deploy/windows)
+
+Existing compatible images keep the guest marker path `/etc/runner-fleet-image`. Environment variable names for worker credentials are configurable. The sandbox client defaults to `FLEET_API_URL` and `FLEET_API_TOKEN`. It accepts HTTPS endpoints and loopback HTTP.
+
+## Development
+
+Install OpenSSL with the `openssl` executable on your PATH, then run `make check` from the repository root. The test suite creates temporary signing keys. To exercise a direct job through the controller against a local test worker, including result retrieval after a restart, use the focused test below.
+
+```sh
+cargo test --locked --test http_contract direct_job_and_ci_share_a_slot_and_direct_result_survives_restart
+```
+
+Huskrelay is distributed under the [MIT license](LICENSE).
