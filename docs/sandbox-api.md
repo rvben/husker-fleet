@@ -1,0 +1,298 @@
+# Sandbox API
+
+A sandbox is a disposable Linux guest that stays up for its lease and takes
+commands and files from the client that leased it. It is meant for agent
+workspaces and other interactive, short-lived compute. Sandboxes use the same
+queue, host limits, placement, hard expiry, cancellation and restart recovery
+as CI runners and direct jobs.
+
+A client holds only its own API token. It never receives a Husker credential
+and is not told which host serves it. Most clients can use the
+[`husker-fleet sandbox` commands](#the-client-commands) and skip the HTTP
+details; `husker-fleet sandbox schema` describes them for a program.
+
+- [Set up a profile and a client](#set-up-a-profile-and-a-client)
+- [Run and publish the API](#run-and-publish-the-api)
+- [Requests](#requests)
+- [Errors](#errors)
+- [How a sandbox ends](#how-a-sandbox-ends)
+- [The client commands](#the-client-commands)
+- [What the operator sees](#what-the-operator-sees)
+- [Trust and limits](#trust-and-limits)
+
+## Set up a profile and a client
+
+Declare a sandbox profile and the clients that may lease it in the inventory:
+
+```toml
+[[profiles]]
+id = "agent-box"
+sandbox = true
+hosts = ["linux-pilot"]
+rootfs = "/var/lib/husker/images/agent-box.ext4"
+kernel = "/var/lib/husker/kernels/vmlinux"
+cpus = 1
+memory_mib = 1024
+lifetime_secs = 3600
+renew_secs = 300
+runner_user = "agent"
+image_marker = "agent-box-v1"
+# Networking is one of three modes, each needing a Firecracker host:
+#   neither key           no network
+#   egress_https          only these names on TCP 443
+#   public_egress_deny    routed public IPv4, excluding these site WAN addresses
+egress_https = ["api.example.com"]
+
+[[api_clients]]
+id = "agents"
+token_env = "FLEET_API_TOKEN_AGENTS"
+profiles = ["agent-box"]
+max_sandboxes = 4
+```
+
+- `lifetime_secs` is the hard limit of a lease.
+- With `renew_secs`, a sandbox also ends when its client has not renewed it
+  for that many seconds, so an abandoned sandbox frees its capacity long
+  before the lifetime. Renewing never extends the lifetime.
+- `max_sandboxes` bounds the queued and live sandboxes one client may hold.
+- A profile sets `egress_https` or `public_egress_deny`, not both. With
+  `public_egress_deny`, the host must confirm the exact exclusions before the
+  sandbox becomes `ready`.
+
+The image needs the `/etc/runner-fleet-image` marker matching `image_marker`,
+an unprivileged `runner_user`, `/usr/sbin/runuser`, `/usr/bin/env` and
+`/bin/chown`. It must boot by itself: a root filesystem that Husker imported
+from an OCI image has no init system of its own, so its guest reports ready
+and then cannot start a command. Start from a root filesystem with an init
+system and let the helper add the marker and the user to a copy:
+
+```sh
+sudo deploy/prepare-sandbox-image.sh \
+  SOURCE.ext4 SOURCE_SHA256 /var/lib/husker/images/agent-box.ext4 agent-box-v1 agent
+```
+
+It refuses an image without an init system, `runuser`, `env` or `chown`,
+never changes the source, and prints the digest of the result.
+`husker-fleet probe` fails when a host assigned to a sandbox profile lacks
+Husker's session cancel or file routes.
+
+## Run and publish the API
+
+Run the API next to the live controller. It is a separate process that shares
+the inventory and the state directory. Its environment needs the Husker token
+variable of every host that serves a sandbox profile and the token variable of
+every API client:
+
+```sh
+husker-fleet --config fleet.toml --state /var/lib/husker-fleet api --listen 127.0.0.1:8788
+```
+
+The listener must be a loopback address. To reach it from other machines, put
+an HTTPS reverse proxy in front:
+
+- [`deploy/caddy.api.example`](../deploy/caddy.api.example) passes only the
+  API routes, does not buffer output streams and caps the request body.
+- [`deploy/husker-fleet-api.service`](../deploy/husker-fleet-api.service)
+  runs the API under systemd with its own credential file.
+
+`GET /healthz` answers 200 without a token while the process is up.
+
+Client tokens need at least 32 bytes, and every client needs a token of its
+own: the API does not start while two clients share one, and a token that two
+clients come to share later is refused for both. The inventory is read on
+every request, so removing a client revokes its access without a restart.
+
+## Requests
+
+Every request carries `Authorization: Bearer <token>`. Bodies and answers are
+JSON. A client sees only its own sandboxes; another client's ID answers
+`not_found`.
+
+| Request | Effect |
+| --- | --- |
+| `POST /v1/sandboxes` `{"profile", "key"}` | Queue a sandbox. Repeating a key returns the same sandbox. |
+| `GET /v1/sandboxes` | The client's queued and live sandboxes. |
+| `GET /v1/sandboxes/{id}` | One sandbox, see below. |
+| `DELETE /v1/sandboxes/{id}` | Release it. The controller destroys the guest within about a second. |
+| `POST /v1/sandboxes/{id}/renew` | Say the sandbox is still in use. With `renew_secs` it then lasts that long again, up to its lifetime; without, nothing changes. |
+| `POST /v1/sandboxes/{id}/exec` `{"command", "key"?, "working_dir"?, "env"?, "timeout_secs"?}` | Start a command as `runner_user`. Returns its `id`. Repeating a `key` starts nothing new. |
+| `GET /v1/sandboxes/{id}/exec/{exec}?after=<cursor>` | The command's state, exit code and the output events after the cursor. |
+| `GET /v1/sandboxes/{id}/exec/{exec}/stream?after=<cursor>` | The same output as a stream, sent as the command produces it. |
+| `POST /v1/sandboxes/{id}/exec/{exec}/cancel` | Cancel the command. |
+| `POST /v1/sandboxes/{id}/files/write` `{"path", "data", "mode"?, "append"?}` | Write base64 `data`. The file is then owned by `runner_user`. |
+| `POST /v1/sandboxes/{id}/files/read` `{"path", "offset"?, "len"?}` | Read base64 `data`, with `size` and `total_size`. |
+
+### A sandbox
+
+A sandbox has `id`, `profile`, `key`, `created_at` and a `state`:
+
+| `state` | Meaning |
+| --- | --- |
+| `queued` | Waiting for capacity. |
+| `starting` | Placed on a host; the guest is booting. |
+| `ready` | Takes commands and files. |
+| `ending` | Released, expired or failed; the guest is being destroyed. |
+| `ended` | Gone. |
+
+`expires_at` appears once the sandbox is placed and is the earlier of its
+lifetime and its renewal window. `outcome` appears once it is ending, and
+`failure` when it could not be provisioned. Commands and files are accepted
+only while the state is `ready`; otherwise the answer is `sandbox_not_ready`.
+
+The controller acts on a new or released sandbox within about a quarter of a
+second and looks again every half second while a guest is being created, so a
+sandbox is ready soon after its guest has booted.
+
+### Commands
+
+`command` is an argument list starting with an absolute guest path. No shell
+is implied; use `["/bin/sh", "-c", "..."]` for shell syntax.
+
+| Field | Rule |
+| --- | --- |
+| `command` | At most 129 arguments and 16384 bytes in total. |
+| `key` | Optional, at most 64 characters. Repeating it returns the command it already started. |
+| `working_dir` | Optional absolute guest path. |
+| `env` | At most 64 variables and 32768 bytes. Set for the command only, after the switch to `runner_user`. With an `env`, the command path may not contain `=`. |
+| `timeout_secs` | At most the profile lifetime. Defaults to 600, or to the lifetime where that is shorter. |
+
+Output arrives as ordered events with a `stream` of `stdout` or `stderr` and
+base64 `data`. Poll with `after` set to the previous `next_cursor` until the
+state is no longer `running` and `has_more` is false. A true
+`output_truncated` means the host kept less output than the command wrote.
+
+The stream sends one JSON object per line (`application/x-ndjson`): each
+output event as it arrives, then one closing line with `state`, `exit_code`,
+`output_truncated`, `next_cursor` and `has_more`. A stream follows a command
+for at most 60 seconds. When the closing line still says `running`, or says
+`{"error", "next_cursor"}` because the host stopped answering, reconnect with
+`after` set to its `next_cursor`. At most 16 streams are open at once; a
+further one answers `unavailable`.
+
+### Files
+
+A path is an absolute guest path of at most 4096 bytes. A call carries at
+most 1 MiB of content: send a larger file in chunks with `append`, and read
+one with `offset` and `len`. A read without `len` returns at most 1 MiB;
+every read carries `total_size`, so compare it with what you have and read
+on. `mode` sets the permission bits of a written file.
+
+Husker's own file path and size policy on each host still applies.
+
+## Errors
+
+A refused request answers with a JSON object holding a stable `error` code.
+It never includes a host response.
+
+| Status | `error` | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_request` | The body, a field or a limit is wrong. |
+| 401 | `unauthorized` | No client has this token, or two clients share it. |
+| 403 | `profile_not_allowed` | The profile does not exist or is not this client's. |
+| 403 | `path_not_allowed` | The host's file policy refuses this path. |
+| 404 | `not_found` | No such sandbox or command for this client. |
+| 409 | `key_conflict` | The key already names a sandbox of another profile. |
+| 409 | `sandbox_not_ready` | The sandbox is not in state `ready`. |
+| 409 | `conflict` | The host saw this command key with a different command. |
+| 413 | `too_large` | The host's size policy refuses this transfer. |
+| 422 | `guest_refused` | The guest could not do it: no such file, a directory, a symlink in the path, a missing parent directory. Host and guest are healthy. |
+| 429 | `quota_exceeded` | The client already holds `max_sandboxes`. |
+| 502 | `host_unavailable` | The host or the guest could not be reached or gave no usable answer. |
+| 503 | `unavailable` | The API is busy or its ledger is; retry. |
+
+## How a sandbox ends
+
+| `outcome` | When |
+| --- | --- |
+| `released` | The client deleted it. |
+| `expired` | Its lifetime or its renewal window passed. |
+| `sandbox_vm_stopped` | Its guest stopped. |
+| `sandbox_vm_replaced` | The guest under its name is no longer the one Fleet created. |
+| `failed` | It never became ready. |
+
+A failed sandbox carries a `failure` code:
+
+| `failure` | Meaning |
+| --- | --- |
+| `create_rejected` | The host refused to create the guest, for example a network mode it does not offer. |
+| `image_check_failed` | The guest booted, but its image lacks the marker, the user or a required program. |
+| `boot_timed_out` | The guest did not become ready in time. |
+| `provisioning_failed` | Anything else; the operator's `status` output has the lease. |
+
+The first three are the operator's to fix: retrying with a new key meets the
+same result until the profile, image or host changes.
+
+## The client commands
+
+`husker-fleet sandbox` is a client of this API, for a person or a program on
+any machine that holds a client token. It needs no inventory and no state:
+
+```sh
+export FLEET_API_URL=https://fleet.example.com FLEET_API_TOKEN=...
+id=$(husker-fleet sandbox create agent-box --wait | jq -r .id)
+husker-fleet sandbox cp ./task.tar "$id:/home/agent/task.tar"
+husker-fleet sandbox exec "$id" --cwd /home/agent -- /bin/sh -c 'tar xf task.tar && ./run.sh'
+husker-fleet sandbox cp "$id:/home/agent/result.json" ./result.json
+husker-fleet sandbox rm "$id"
+```
+
+`ls`, `show` and `renew` cover the rest of the API. Every command but `exec`
+prints one JSON value. A failure prints `{"error", "status"}` on standard
+error and exits 125, including a missing or invalid API address or token
+(`api_url_missing`, `api_url_invalid`, `token_missing`).
+
+`exec` writes the command's output to its own standard output and standard
+error as the command produces it and reconnects when a stream ends.
+
+| Exit code | Meaning |
+| --- | --- |
+| the command's own | The command ran to its end. |
+| 124 | The command ended without an exit code: timed out or cancelled. |
+| 125 | Fleet could not start or follow it. |
+| 130 | Interrupted; the command was cancelled too. |
+
+When the host kept less output than the command wrote, the last line on
+standard error is `{"warning": "output_truncated"}`.
+
+`cp` copies one file of any size in either direction. A file copied in keeps
+its permission bits and is owned by `runner_user`. A file copied out gets the
+permissions of any new local file and appears only once it is complete; when
+it is written to in the sandbox while it is copied, `cp` fails with
+`remote_file_changed` and leaves nothing behind. Directories are not copied;
+send an archive and unpack it with `exec`.
+
+The token is sent only over HTTPS, or to an API on the same machine. It is
+never sent on to a redirect, and an API on the same machine is reached
+without any proxy from the environment.
+
+## What the operator sees
+
+The operator commands `status` and `cancel` cover sandbox leases like any
+other. `husker-fleet health` counts the unfinished sandboxes by state and the
+retained failures by code, and times the interval from request to ready. Its
+metrics output carries `runner_fleet_sandboxes{state}` and
+`runner_fleet_sandbox_failures{failure}`.
+
+The API writes an audit record for every action a client takes on a sandbox,
+one JSON object per line on standard error:
+
+```json
+{"at":1796903657,"audit":"exec","client":"agents","sandbox":"<id>","program":"/bin/sh","exec":"<id>","result":"ok"}
+```
+
+`audit` is `create`, `renew`, `release`, `exec`, `exec_cancel`, `file_read`
+or `file_write`. `result` is `ok` or the error code the client got. A record
+also names the `profile`, the command's `program` and `exec` ID, or the file
+`path`. It never holds command arguments, environment values or file content.
+Requests that are refused before they reach a sandbox, and reads of state and
+output, are not recorded.
+
+## Trust and limits
+
+The guest is the isolation boundary, not `runner_user`. Commands run as that
+user, but the file routes act as root inside the guest: a client can read and
+replace any file in its own sandbox. Put nothing in a sandbox image that its
+clients may not see.
+
+Not supported for sandboxes: macOS and Windows guests, unrestricted NAT
+networking, inbound ports and stored secrets.

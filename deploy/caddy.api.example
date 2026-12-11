@@ -1,0 +1,19 @@
+# Publish the Fleet sandbox API over HTTPS. The API itself listens on loopback
+# only and authenticates every request with the client's bearer token.
+fleet.example.com {
+	# Only the API routes and the health check are reachable.
+	@api path /v1/sandboxes /v1/sandboxes/* /healthz
+	handle @api {
+		reverse_proxy 127.0.0.1:8788 {
+			# Output streams are sent line by line; do not buffer them.
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+	# File calls carry at most 1 MiB of content, base64-encoded.
+	request_body {
+		max_size 2MB
+	}
+}

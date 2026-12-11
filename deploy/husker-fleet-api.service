@@ -1,0 +1,43 @@
+# Example unit for the sandbox API. Adjust the account, the paths and the name
+# of the controller's unit to your installation.
+[Unit]
+Description=Husker Fleet sandbox API for authenticated clients
+Wants=network-online.target
+After=network-online.target husker-fleet.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=husker-fleet
+Group=husker-fleet
+WorkingDirectory=/var/lib/husker-fleet
+UMask=0077
+# Only what the API uses: the Husker token of every host that serves a sandbox
+# profile and the token of every API client. No GitHub or Gitea credential.
+EnvironmentFile=/etc/husker-fleet/api-credentials
+ExecStart=/usr/local/bin/husker-fleet --config /etc/husker-fleet/fleet.toml --state /var/lib/husker-fleet api --listen 127.0.0.1:8788
+# Standard error is the audit log, one JSON object per line:
+#   journalctl -u husker-fleet-api -o cat --no-pager -n 100
+StandardOutput=journal
+StandardError=journal
+Restart=on-failure
+RestartSec=10
+# Longer than an output stream follows a command.
+TimeoutStopSec=90
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/husker-fleet
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
