@@ -4,7 +4,7 @@ use crate::{
     store::{JobResult, Lease, Store, Work},
 };
 use anyhow::{Context, Result, ensure};
-use std::time::Duration;
+use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 
 /// Whether the controller should tick again before its interval has passed,
 /// so a sandbox or direct job does not wait out an idle interval at each step.
@@ -103,6 +103,16 @@ impl<B: Backend> Controller<B> {
         now: i64,
         admit: bool,
     ) -> Result<()> {
+        self.reconcile(config, now, admit, &BTreeMap::new()).await
+    }
+
+    pub async fn reconcile(
+        &mut self,
+        config: &Config,
+        now: i64,
+        admit: bool,
+        boot_timeouts: &BTreeMap<String, NonZeroU32>,
+    ) -> Result<()> {
         let started = std::time::Instant::now();
         config.validate()?;
         self.store.check_host_origins(config)?;
@@ -145,7 +155,12 @@ impl<B: Backend> Controller<B> {
             if !admit && l.phase == "reserved" {
                 continue;
             }
-            if let Err(error) = self.step(&mut l, current).await {
+            let boot_timeout = l
+                .host
+                .as_ref()
+                .and_then(|host| boot_timeouts.get(&host.id))
+                .copied();
+            if let Err(error) = self.step(&mut l, current, boot_timeout).await {
                 // Detailed remote responses can contain secrets. Only bounded local codes enter state.
                 l.issue = Some(
                     match l.phase.as_str() {
@@ -224,7 +239,12 @@ impl<B: Backend> Controller<B> {
         lease.issue = Some("worker_memory_pressure".into());
     }
 
-    async fn step(&mut self, l: &mut Lease, now: i64) -> Result<()> {
+    async fn step(
+        &mut self,
+        l: &mut Lease,
+        now: i64,
+        boot_timeout: Option<NonZeroU32>,
+    ) -> Result<()> {
         let started = std::time::Instant::now();
         match l.phase.as_str() {
             "queued" => {}
@@ -283,18 +303,18 @@ impl<B: Backend> Controller<B> {
                     .ok_or_else(|| anyhow::anyhow!("VM missing before registration"))?;
                 verify_vm(l, &vm, now)?;
                 // Probe across ticks instead of blocking the whole fleet on a
-                // cold macOS boot. The persisted lifetime anchors this deadline
+                // slow guest boot. The persisted lifetime anchors this deadline
                 // across controller restarts, so failures cannot extend it.
                 let readiness = self.backend.ready(l).await;
                 if !matches!(readiness, Ok(true)) {
                     let budget = match l.profile.os {
                         crate::config::GuestOs::Macos => 480,
                         crate::config::GuestOs::Windows => 600,
-                        crate::config::GuestOs::Linux => 120,
+                        crate::config::GuestOs::Linux => boot_timeout.map_or(120, NonZeroU32::get),
                     };
                     let created_at = l.deadline.context("missing VM deadline")?
                         - i64::from(l.profile.lifetime_secs);
-                    if now >= created_at + budget {
+                    if now >= created_at + i64::from(budget) {
                         return Err(Unprovisioned::BootTimeout.into());
                     }
                     l.issue = Some(

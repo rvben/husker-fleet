@@ -817,6 +817,83 @@ async fn macos_cold_start_uses_apple_vz_runs_unprivileged_and_returns_to_zero() 
 }
 
 #[tokio::test]
+async fn linux_boot_timeout_is_scoped_to_the_reserved_host_and_original_deadline() {
+    for (override_reserved_host, becomes_ready) in [(false, false), (true, false), (true, true)] {
+        let (cfg, mut c, remote, server) = fixture().await;
+        let host = if override_reserved_host {
+            cfg.hosts[0].id.as_str()
+        } else {
+            "another-host"
+        };
+        let timeouts =
+            std::collections::BTreeMap::from([(host.to_owned(), 480.try_into().unwrap())]);
+        remote.lock().unwrap().not_ready = true;
+        let now = chrono::Utc::now().timestamp();
+        for _ in 0..3 {
+            c.reconcile(&cfg, now, true, &timeouts).await.unwrap();
+        }
+        let row = &c.store.all().unwrap()[0];
+        let start = row.deadline.unwrap() - i64::from(row.profile.lifetime_secs);
+        c.reconcile(&cfg, start + 119, true, &timeouts)
+            .await
+            .unwrap();
+        assert_eq!(c.store.all().unwrap()[0].phase, "booted");
+        c.reconcile(&cfg, start + 120, true, &timeouts)
+            .await
+            .unwrap();
+        if !override_reserved_host {
+            assert_eq!(
+                c.store.all().unwrap()[0].failure.as_deref(),
+                Some("boot_timed_out")
+            );
+        } else {
+            c.reconcile(&cfg, start + 367, true, &timeouts)
+                .await
+                .unwrap();
+            assert_eq!(c.store.all().unwrap()[0].phase, "booted");
+            assert!(remote.lock().unwrap().runner.is_none());
+            if becomes_ready {
+                remote.lock().unwrap().not_ready = false;
+                c.reconcile(&cfg, start + 368, true, &timeouts)
+                    .await
+                    .unwrap();
+                assert_eq!(c.store.all().unwrap()[0].phase, "running");
+            } else {
+                c.reconcile(&cfg, start + 480, true, &timeouts)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    c.store.all().unwrap()[0].failure.as_deref(),
+                    Some("boot_timed_out")
+                );
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn linux_boot_timeout_cannot_extend_the_vm_lifetime() {
+    let (cfg, mut c, remote, server) = fixture().await;
+    let timeouts =
+        std::collections::BTreeMap::from([(cfg.hosts[0].id.clone(), u32::MAX.try_into().unwrap())]);
+    remote.lock().unwrap().not_ready = true;
+    let now = chrono::Utc::now().timestamp();
+    for _ in 0..3 {
+        c.reconcile(&cfg, now, true, &timeouts).await.unwrap();
+    }
+    let lease = &c.store.all().unwrap()[0];
+    let deadline = lease.deadline.unwrap();
+    c.reconcile(&cfg, deadline, true, &timeouts).await.unwrap();
+    assert_eq!(
+        c.store.all().unwrap()[0].outcome.as_deref(),
+        Some("expired")
+    );
+    assert!(remote.lock().unwrap().runner.is_none());
+    server.abort();
+}
+
+#[tokio::test]
 async fn macos_readiness_waits_across_ticks_without_reprovisioning_or_extending_deadline() {
     for (expires, unavailable) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut cfg, mut c, remote, server) = fixture().await;
@@ -870,7 +947,13 @@ async fn macos_readiness_waits_across_ticks_without_reprovisioning_or_extending_
         assert_eq!(c.store.all().unwrap()[0].vm_id, l.vm_id);
         assert_eq!(c.store.all().unwrap()[0].name, l.name);
         if expires {
-            c.tick(&cfg, start + 480).await.unwrap();
+            let timeouts = std::collections::BTreeMap::from([(
+                cfg.hosts[0].id.clone(),
+                900.try_into().unwrap(),
+            )]);
+            c.reconcile(&cfg, start + 480, true, &timeouts)
+                .await
+                .unwrap();
             assert_eq!(c.store.all().unwrap()[0].phase, "cleaning");
             c.tick(&cfg, start + 481).await.unwrap();
             assert!(c.store.all().unwrap()[0].terminal());

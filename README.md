@@ -70,6 +70,8 @@ On a Windows worker, place `hyperv-worker.ps1`, `powershell-broker.ps1` and `gue
 
 Existing compatible images keep the guest marker path `/etc/runner-fleet-image`. Environment variable names for worker credentials are configurable. The sandbox client defaults to `FLEET_API_URL` and `FLEET_API_TOKEN`. It accepts HTTPS endpoints and loopback HTTP.
 
+A guest has 120 seconds to become ready on Linux, 480 seconds on macOS, and 600 seconds on Windows. Set `--linux-boot-timeout HOST=SECONDS` on `run` or `tick` if a worker needs a different Linux boot window. Repeat the flag for additional hosts. The window is measured from the start of the VM lifetime and cannot extend the guest lifetime.
+
 ## Development
 
 Install OpenSSL with the `openssl` executable on your PATH, then run `make check` from the repository root. The test suite creates temporary signing keys. To exercise a direct job through the controller against a local test worker, including result retrieval after a restart, use the focused test below.

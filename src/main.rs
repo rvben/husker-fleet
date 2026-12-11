@@ -5,7 +5,7 @@ use husker_fleet::{
     client, config::Config, controller::Controller, health, ports::HttpBackend, store::Store,
     webhook,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, time::Duration};
 
 type DiscoveryTask =
     tokio::task::JoinHandle<Result<(serde_json::Value, Config, Vec<demand::Observation>)>>;
@@ -115,11 +115,15 @@ enum Command {
     Resume { host: String },
     /// Perform one reconciliation tick. External mutations require --live.
     Tick {
+        #[command(flatten)]
+        boot_timeouts: BootTimeouts,
         #[arg(long)]
         live: bool,
     },
     /// Run the persistent reconciler. External mutations require --live.
     Run {
+        #[command(flatten)]
+        boot_timeouts: BootTimeouts,
         #[arg(long)]
         live: bool,
         #[arg(long, default_value_t = 5)]
@@ -130,6 +134,34 @@ enum Command {
         #[arg(long, default_value_t = 180)]
         discovery_interval_secs: u64,
     },
+}
+
+#[derive(clap::Args)]
+struct BootTimeouts {
+    /// Allow a host this many seconds to boot a Linux guest. Repeat for additional hosts.
+    #[arg(long = "linux-boot-timeout", value_name = "HOST=SECONDS")]
+    overrides: Vec<String>,
+}
+
+impl BootTimeouts {
+    fn resolve(&self, inventory: &Config) -> Result<BTreeMap<String, NonZeroU32>> {
+        let mut timeouts = BTreeMap::new();
+        for value in &self.overrides {
+            let (host, seconds) = value.split_once('=').context("expected HOST=SECONDS")?;
+            ensure!(
+                inventory.hosts.iter().any(|h| h.id == host),
+                "unknown boot timeout host: {host}"
+            );
+            let seconds = seconds
+                .parse()
+                .context("boot timeout must be a positive number of seconds")?;
+            ensure!(
+                timeouts.insert(host.to_owned(), seconds).is_none(),
+                "duplicate boot timeout host: {host}"
+            );
+        }
+        Ok(timeouts)
+    }
 }
 
 fn load(path: &std::path::Path) -> Result<Config> {
@@ -223,7 +255,7 @@ async fn main() -> Result<()> {
     }
     if matches!(
         cli.command,
-        Command::Tick { live: false } | Command::Run { live: false, .. }
+        Command::Tick { live: false, .. } | Command::Run { live: false, .. }
     ) {
         anyhow::bail!("external mutations are disabled; pass --live only for an approved pilot");
     }
@@ -397,7 +429,10 @@ async fn main() -> Result<()> {
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
             store.drain(&host, false)?;
         }
-        Command::Tick { live } => {
+        Command::Tick {
+            live,
+            boot_timeouts,
+        } => {
             ensure!(
                 live,
                 "external mutations are disabled; pass --live only for an approved pilot"
@@ -409,7 +444,12 @@ async fn main() -> Result<()> {
                 backend: HttpBackend::configured(&config)?,
             };
             controller
-                .tick(&config, chrono::Utc::now().timestamp())
+                .reconcile(
+                    &config,
+                    chrono::Utc::now().timestamp(),
+                    true,
+                    &boot_timeouts.resolve(&config)?,
+                )
                 .await?;
             println!(
                 "{}",
@@ -417,6 +457,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::Run {
+            boot_timeouts,
             live,
             interval_secs,
             discover,
@@ -455,6 +496,7 @@ async fn main() -> Result<()> {
                     .all(|p| interval_secs <= u64::from(p.lifetime_secs) / 4),
                 "poll interval must not exceed one quarter of any profile lifetime"
             );
+            let boot_timeouts = boot_timeouts.resolve(&initial_config)?;
             let mut current_config = initial_config.clone();
             let mut controller = Controller {
                 store,
@@ -726,10 +768,11 @@ async fn main() -> Result<()> {
                 let before = controller.store.standalone_work()?;
                 // Finish the in-flight operation before releasing the controller lock.
                 controller
-                    .tick_with_admissions(
+                    .reconcile(
                         &config,
                         chrono::Utc::now().timestamp(),
                         admissions_enabled,
+                        &boot_timeouts,
                     )
                     .await?;
                 if controller.store.observation("monitor:controller", &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"admissions_enabled":admissions_enabled,"discover":discover,"interval_secs":interval_secs})).is_err() {
@@ -776,6 +819,34 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boot_timeout_cli_validates_hosts_and_positive_seconds() -> Result<()> {
+        let cfg: Config = toml::from_str(include_str!("../fleet.example.toml"))?;
+        let host = &cfg.hosts[0].id;
+        for command in ["run", "tick"] {
+            for (values, valid) in [
+                (vec![format!("{host}=480")], true),
+                (vec![format!("{host}=0")], false),
+                (vec!["unknown-host=480".into()], false),
+                (vec!["480".into()], false),
+                (vec![format!("{host}=120"), format!("{host}=480")], false),
+            ] {
+                let mut args = vec!["husker-fleet", command, "--live"];
+                for value in &values {
+                    args.extend(["--linux-boot-timeout", value]);
+                }
+                let cli = Cli::try_parse_from(args)?;
+                let (Command::Run { boot_timeouts, .. } | Command::Tick { boot_timeouts, .. }) =
+                    cli.command
+                else {
+                    unreachable!()
+                };
+                assert_eq!(boot_timeouts.resolve(&cfg).is_ok(), valid);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn failed_catalog_keeps_last_successful_profile_scope() {
         let prior = serde_json::json!({"observed_at":10,"profiles":2,"profile_ids":["current"],"issue":null});
