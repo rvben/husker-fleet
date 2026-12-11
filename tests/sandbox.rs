@@ -179,6 +179,16 @@ async fn husker(
             if s.output_lost_after.is_some_and(|lost| after >= lost) {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
+            if after == 0 && s.running_reads > 0 {
+                // A running command's page holds all it has written so far.
+                return Json(json!({
+                    "session": {"id": EXEC_ID, "state": "running", "exit_code": null, "output_truncated": false},
+                    "events": [all[0]],
+                    "next_cursor": 1,
+                    "has_more": false,
+                }))
+                .into_response();
+            }
             if after == 1 && s.running_reads > 0 {
                 s.running_reads -= 1;
                 return Json(json!({
