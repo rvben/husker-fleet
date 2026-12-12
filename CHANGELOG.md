@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.1](https://github.com/rvben/husker-fleet/compare/v0.1.0...v0.1.1) - 2026-12-12
+
+### Fixed
+
+- **ui**: polish Mission Control layout, drawer visibility, and mobile UX ([2df2a01](https://github.com/rvben/husker-fleet/commit/2df2a014c7f5a582eb0cf52597881073d9beed27))
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
