@@ -6,11 +6,11 @@
 //! `HUSKER_FLEET_UI_TOKEN` authentication (via `Authorization: Bearer` or
 //! `HttpOnly; SameSite=Strict` session cookie set by `POST /api/auth`).
 
-use crate::{config::Config, health, notify, store::Store};
+use crate::{config::Config, health, insights, notify, store::Store};
 use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path as UrlPath, Request, State},
+    extract::{Path as UrlPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -388,6 +388,53 @@ async fn api_snapshot(State(svc): State<Arc<UiService>>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryQuery {
+    since: String,
+    host: Option<String>,
+    add_memory: Option<std::num::NonZeroU32>,
+}
+
+async fn api_insights(
+    State(svc): State<Arc<UiService>>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    let Ok(seconds) = insights::window(&query.since) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let extra = match (query.host, query.add_memory) {
+        (None, None) => None,
+        (Some(host), Some(memory)) if crate::config::identifier(&host) => {
+            Some((host, memory.get()))
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let store = Store::open_read_only(&svc.state)?;
+        insights::report(
+            &store,
+            chrono::Utc::now().timestamp(),
+            seconds,
+            extra.as_ref().map(|(h, m)| (h.as_str(), *m)),
+        )
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) if err.is::<insights::NoSamples>() => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":"no_samples"})),
+        )
+            .into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"ledger_unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_metrics(State(svc): State<Arc<UiService>>) -> Response {
     let state = svc.state.clone();
     match tokio::task::spawn_blocking(move || -> Result<String> {
@@ -651,6 +698,7 @@ fn router_internal(
         .route("/assets/app.js", get(script))
         .route("/api/auth", post(api_auth))
         .route("/api/snapshot", get(api_snapshot))
+        .route("/api/insights", get(api_insights))
         .route("/api/events", get(api_events))
         .route("/api/hosts/{id}/drain", post(api_drain))
         .route("/api/hosts/{id}/resume", post(api_resume))

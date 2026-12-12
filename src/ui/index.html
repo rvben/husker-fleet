@@ -48,6 +48,12 @@
             <span>Leases</span>
             <span class="nav-count" id="nav-active-count">0</span>
           </button>
+          <button class="nav-item" data-view="planning" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 3v18h18M8 16v-5m5 5V5m5 11V8"/>
+            </svg>
+            <span>Capacity</span>
+          </button>
           <button class="nav-item" data-view="alerts" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
@@ -164,6 +170,59 @@
             </thead>
             <tbody id="leases-tbody"></tbody>
           </table>
+        </div>
+      </section>
+
+      <section class="view" id="view-planning">
+        <div class="section-head">
+          <h1>Capacity planning</h1>
+          <div class="segmented" id="history-window" role="group" aria-label="History window">
+            <button type="button" class="seg-btn" data-range="24h" aria-pressed="false">24 hours</button>
+            <button type="button" class="seg-btn is-active" data-range="7d" aria-pressed="true">7 days</button>
+            <button type="button" class="seg-btn" data-range="30d" aria-pressed="false">30 days</button>
+          </div>
+        </div>
+        <p id="history-status" role="status"></p>
+        <div id="history-content" hidden>
+          <div class="section-block panel history-detail" id="history-detail">
+            <div class="history-breakdown">
+              <label for="history-host">Queue time by worker</label>
+              <select id="history-host" class="search-input"></select>
+              <div id="history-wait"></div>
+            </div>
+            <form id="memory-model">
+              <h2>Simulate more memory</h2>
+              <label for="history-memory">Add to the worker budget (MiB)</label>
+              <div class="history-controls">
+                <input class="search-input" type="number" min="1" max="4294967295" step="1" required id="history-memory" value="4096" />
+                <button class="btn btn-secondary" type="submit">Simulate</button>
+              </div>
+              <output id="history-result" aria-live="polite"></output>
+              <p>The model advances a start only when memory alone blocked it. Finish times stay fixed. No settings change.</p>
+            </form>
+          </div>
+          <div class="section-block">
+            <div class="section-head">
+              <h1>Reservations and waits</h1>
+              <div class="segmented" id="history-group" role="group" aria-label="Group reservations by">
+                <button class="seg-btn is-active" data-group="hosts" type="button" aria-pressed="true">Worker</button>
+                <button class="seg-btn" data-group="profiles" type="button" aria-pressed="false">Profile</button>
+                <button class="seg-btn" data-group="architectures" type="button" aria-pressed="false">Architecture</button>
+              </div>
+            </div>
+            <div class="panel table-panel">
+              <table class="data-table" aria-label="Reservation history">
+                <thead><tr>
+                  <th id="history-name">Worker</th><th>Busy time</th>
+                  <th class="col-num">vCPU h</th><th class="col-num">GiB h</th>
+                  <th class="col-num">Samples</th><th class="col-num">Wait p50</th>
+                  <th class="col-num">Wait p95</th><th class="col-num">Total wait</th>
+                </tr></thead>
+                <tbody id="history-rows"></tbody>
+              </table>
+            </div>
+            <p class="history-note">Busy time is the share of the window with at least one reservation. Resource hours include standby and cleanup. Waits cover requests made in this window. Causes are estimates from overlapping reservations on the assigned worker.</p>
+          </div>
         </div>
       </section>
 

@@ -566,6 +566,141 @@
     renderAll();
   }
 
+  const planning = {range: "7d", group: "hosts", data: null, request: null};
+  const causes = {
+    memory: "Memory", slots: "Slots", cpu: "CPU", macos_limit: "macOS limit",
+    multiple: "Several limits", unexplained: "Unexplained",
+  };
+
+  function renderHistoryTable() {
+    const data = planning.data;
+    const group = planning.group;
+    $("#history-name").textContent = $("#history-group .is-active").textContent;
+    $("#history-rows").innerHTML = data[group].map(row => {
+      const q = row.queue;
+      const share = 100 * row.busy_seconds / (data.observed_at - data.since);
+      const worker = group === "hosts" && q;
+      const name = worker
+        ? `<button type="button" class="history-pick" data-worker="${esc(row.name)}">${esc(row.name)}</button>`
+        : esc(row.name);
+      return `<tr>
+        <td>${name}</td>
+        <td><div class="history-share"><meter min="0" max="100" value="${share}" aria-label="Busy percentage"></meter>${share.toFixed(1)}%</div></td>
+        <td class="col-num">${(row.cpu_seconds / 3600).toFixed(1)}</td>
+        <td class="col-num">${(row.memory_mib_seconds / 3686400).toFixed(1)}</td>
+        <td class="col-num">${q?.count ?? 0}</td>
+        <td class="col-num">${fmtDur(q?.p50_seconds)}</td>
+        <td class="col-num">${fmtDur(q?.p95_seconds)}</td>
+        <td class="col-num">${fmtDur(q?.sum_seconds)}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function renderWorker() {
+    const row = planning.data.hosts.find(r => r.name === $("#history-host").value);
+    $("#history-detail").hidden = !row?.queue;
+    $("#history-result").textContent = "";
+    if (!row?.queue) return;
+    const sum = row.queue.sum_seconds;
+    const bars = Object.entries(row.wait).filter(([,n]) => n > 0).sort((a,b) => b[1] - a[1])
+      .map(([key,n]) => `<div class="cause-row">
+        <span>${esc(causes[key])}</span>
+        <div class="cause-track"><div class="cause-fill cause-${key}" style="width:${100*n/sum}%"></div></div>
+        <span>${fmtDur(n)}</span>
+      </div>`).join("");
+    $("#history-wait").innerHTML = `
+      <p>${fmtDur(sum)} total wait across ${row.queue.count} reservations</p>
+      ${bars || "<p>No queue delay recorded.</p>"}
+      <p>${esc(row.recommendation || "")}</p>`;
+  }
+
+  async function fetchHistory(simulate = false) {
+    planning.request?.abort();
+    const request = new AbortController();
+    planning.request = request;
+    const params = new URLSearchParams({since: planning.range});
+    const picker = $("#history-host");
+    const result = $("#history-result");
+    const status = $("#history-status");
+    const content = $("#history-content");
+    if (simulate) {
+      params.set("host", picker.value);
+      params.set("add_memory", $("#history-memory").value);
+      result.textContent = "Replaying reservations…";
+    } else {
+      content.hidden = true;
+      status.textContent = "Reading reservation history…";
+    }
+    try {
+      const res = await fetch(`/api/insights?${params}`, {signal:request.signal, cache:"no-store"});
+      if (!res.ok) {
+        const target = simulate ? result : status;
+        target.textContent = res.status === 422 ? "No samples for this worker. Refresh the history."
+          : "History unavailable. Check access and refresh.";
+        return;
+      }
+      const data = await res.json();
+      if (request.signal.aborted) return;
+      planning.data = data;
+      const q = data.total.queue;
+      const stats = q ? `${q.count} measured · p50 ${fmtDur(q.p50_seconds)} · p95 ${fmtDur(q.p95_seconds)}`
+        : "No measured waits in this window";
+      status.textContent = `${stats} · ${data.pending} pending · ${data.unreserved} unreserved · ${data.incomplete} incomplete · ${new Date(data.observed_at * 1000).toISOString().slice(11,19)} UTC`;
+      content.hidden = data.hosts.length === 0;
+      const chosen = picker.value;
+      const available = data.hosts.filter(r => r.queue);
+      picker.replaceChildren(...available.map(r => new Option(r.name, r.name)));
+      if (available.some(r => r.name === chosen)) picker.value = chosen;
+      renderWorker();
+      renderHistoryTable();
+      if (data.simulation) {
+        const s = data.simulation;
+        result.innerHTML = `<strong>${fmtDur(s.saved_seconds)} less total wait</strong>
+          <span>${s.earlier_reservations} of ${s.observed.count} could start earlier</span>
+          <span>p95 wait &nbsp; ${fmtDur(s.observed.p95_seconds)} → ${fmtDur(s.estimated.p95_seconds)}</span>`;
+      }
+    } catch (error) {
+      if (!request.signal.aborted) {
+        const target = simulate ? result : status;
+        target.textContent = "Could not load capacity history. Refresh to retry.";
+      }
+    }
+  }
+
+  function chooseHistoryWorker() {
+    planning.request?.abort();
+    renderWorker();
+  }
+
+  $("#history-host").addEventListener("change", chooseHistoryWorker);
+  $("#history-rows").addEventListener("click", event => {
+    const button = event.target.closest("[data-worker]");
+    if (!button) return;
+    $("#history-host").value = button.dataset.worker;
+    chooseHistoryWorker();
+    $("#history-host").focus();
+    $("#history-detail").scrollIntoView({block:"nearest"});
+  });
+  $("#memory-model").addEventListener("submit", event => {
+    event.preventDefault();
+    fetchHistory(true);
+  });
+  $("#history-memory").addEventListener("input", () => {
+    planning.request?.abort();
+    $("#history-result").textContent = "";
+  });
+  for (const key of ["range","group"]) {
+    $$(`#view-planning [data-${key}]`).forEach(btn => btn.addEventListener("click", () => {
+      planning[key] = btn.dataset[key];
+      for (const sibling of btn.parentElement.children) {
+        sibling.classList.toggle("is-active", sibling === btn);
+        sibling.setAttribute("aria-pressed", String(sibling === btn));
+      }
+      if (key === "range") fetchHistory();
+      else renderHistoryTable();
+    }));
+  }
+
   async function fetchMetrics() {
     const res = await fetch("/metrics");
     if (!res.ok) return;
@@ -635,6 +770,7 @@
       $$(".nav-item").forEach((b) => b.classList.toggle("is-active", b === btn));
       $$(".view").forEach((v) => v.classList.toggle("is-active", v.id === `view-${state.view}`));
       if (state.view === "metrics") fetchMetrics();
+      if (state.view === "planning") fetchHistory();
     });
   });
 
@@ -682,6 +818,7 @@
     fetchSnapshot();
     if (!eventSource) connectStream();
     if (state.view === "metrics") fetchMetrics();
+    if (state.view === "planning") fetchHistory();
   });
 
   $("#drawer-close").addEventListener("click", closeDrawer);

@@ -63,7 +63,7 @@ fn age(now: i64, timestamp: Option<i64>) -> Option<i64> {
         .map(|t| now.saturating_sub(t).max(0))
 }
 
-fn timing(mut samples: Vec<u64>) -> Timing {
+pub(crate) fn timing(mut samples: Vec<u64>) -> Timing {
     samples.sort_unstable();
     let n = samples.len();
     if n == 0 {

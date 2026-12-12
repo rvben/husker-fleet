@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use husker_fleet::{
-    client, config::Config, controller::Controller, demand, display, health, mcp, notify, ops,
-    ports::HttpBackend, store::Store, tui, ui, webhook,
+    client, config::Config, controller::Controller, demand, display, health, insights, mcp, notify,
+    ops, ports::HttpBackend, store::Store, tui, ui, webhook,
 };
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, time::Duration};
 
@@ -58,6 +58,27 @@ enum Command {
     },
     /// Read a direct job's exit code and retained stdout/stderr events as JSON.
     JobResult { id: String },
+    /// Historical utilization and queue percentiles by worker, profile and architecture.
+    Insights {
+        /// Rolling interval in hours or days (1h through 90d).
+        #[arg(long, default_value="7d", value_parser=insights::window)]
+        since: i64,
+    },
+    /// Compare observed queue waits with overlapping reservations on each worker.
+    Bottlenecks {
+        #[arg(long, default_value="7d", value_parser=insights::window)]
+        since: i64,
+    },
+    /// Estimate earlier reservations with more memory on one worker. Never changes inventory.
+    Simulate {
+        #[arg(long)]
+        host: String,
+        /// Extra MiB above each saved worker budget.
+        #[arg(long)]
+        add_memory: NonZeroU32,
+        #[arg(long, default_value="7d", value_parser=insights::window)]
+        since: i64,
+    },
     /// Show local worker budgets and estimated profile placement as JSON.
     Capacity,
     /// Explain the last placement attempt for a lease as JSON.
@@ -638,6 +659,9 @@ async fn main() -> Result<()> {
         cli.command,
         Command::Health { .. }
             | Command::Metrics
+            | Command::Insights { .. }
+            | Command::Bottlenecks { .. }
+            | Command::Simulate { .. }
             | Command::Capacity
             | Command::Explain { .. }
             | Command::Status
@@ -661,6 +685,48 @@ async fn main() -> Result<()> {
         | Command::Api { .. }
         | Command::Sandbox { .. }
         | Command::Webhook { .. } => unreachable!(),
+        Command::Insights { since } | Command::Bottlenecks { since } => {
+            let report = insights::report(&store, chrono::Utc::now().timestamp(), since, None)?;
+            if matches!(cli.command, Command::Bottlenecks { .. }) {
+                let summary = serde_json::json!({
+                    "since": report.since, "observed_at": report.observed_at,
+                    "incomplete": report.incomplete, "pending": report.pending,
+                    "unreserved": report.unreserved, "hosts": report.hosts,
+                });
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+        }
+        Command::Simulate {
+            since,
+            host,
+            add_memory,
+        } => {
+            let report = insights::report(
+                &store,
+                chrono::Utc::now().timestamp(),
+                since,
+                Some((&host, add_memory.get())),
+            )?;
+            #[derive(serde::Serialize)]
+            struct Estimate {
+                since: i64,
+                observed_at: i64,
+                incomplete: usize,
+                #[serde(flatten)]
+                simulation: insights::Simulation,
+            }
+            let result = Estimate {
+                since: report.since,
+                observed_at: report.observed_at,
+                incomplete: report.incomplete,
+                simulation: report
+                    .simulation
+                    .context("no measured reservations for this worker")?,
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Command::Capacity => {
             let config = load(&cli.config)?;
             let report = store.capacity(&config, None, chrono::Utc::now().timestamp())?;

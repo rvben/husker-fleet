@@ -94,6 +94,42 @@ Use `--capability NAME` for tools declared by the image operator. The
 [matching rules](docs/sandbox-api.md#match-a-sandbox) also apply to the MCP
 tools `sandbox_capacity` and `sandbox_create`.
 
+## Plan local capacity
+
+Open **Capacity** in Mission Control or read the same history as JSON.
+These commands only read the local ledger. They use seven days by default
+and accept whole hours or days from `1h` through `90d`.
+
+```sh
+husker-fleet --state "$state" insights --since 7d
+husker-fleet --state "$state" bottlenecks
+husker-fleet --state "$state" simulate --host linux-pilot --add-memory 4096
+```
+
+`insights` groups reservations by worker, profile and architecture. Busy time
+counts each second with at least one reservation once. Slot, vCPU and memory
+totals count concurrent reservations separately, including standby and
+cleanup, clipped to the window. They measure reserved resources. Guest activity is not sampled.
+
+Queue samples measure time from request to reservation for requests made in
+the window. A warm claim has zero wait. Standby creation supplies no sample.
+A null queue means no samples. `pending` includes older requests still waiting.
+`unreserved` counts requests in the window that ended or were cancelled before
+reservation. Incomplete records are counted separately and excluded, so
+estimates can miss overlapping work.
+
+`bottlenecks` compares each second of wait with reservations on the assigned
+worker using the budget saved at placement. Several limits can apply at once.
+Unexplained time can include queue priority, worker health or scheduling
+delays. Fleet infers these causes from the ledger.
+
+`simulate` adds the specified MiB to each saved budget on one worker. It
+estimates how much sooner reservations could start if memory alone blocked
+them immediately before admission. Earlier reservations get first use of the
+extra capacity, including requests queued before the window. Worker choices,
+standby allocations and finish times stay fixed. The result estimates total
+queue time saved and the worker's new wait percentiles. It changes no settings.
+
 ## Sandboxes and CI
 
 - **Linux sandboxes.** Configure a sandbox profile and an API client with a token, profile allowlist and lease quota. Run `husker-fleet api` and the live controller against the same inventory and ledger (or run `husker-fleet up --live` to launch controller, Sandbox API, Mission Control UI and `/metrics` together). Clients use `husker-fleet sandbox create`, `exec`, `cp` (files or directories with `--recursive`), `run` (one-liner create/sync/exec/pull/rm), `shell` and `rm`. Run `husker-fleet sandbox schema` for machine-readable commands and exit codes. Set `warm_pool = N` on a sandbox profile to keep pre-booted, preflight-verified standby VMs ready for sub-100ms leasing, and `priority = 0..100` to prioritize interactive workloads over batch CI. The API listens on loopback, so publish it through an HTTPS reverse proxy. The guest VM is the isolation boundary. [Sandbox API reference](docs/sandbox-api.md) · [Example inventory](fleet.example.toml)

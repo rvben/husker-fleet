@@ -7,6 +7,7 @@ pub mod demand;
 pub mod display;
 mod gitea;
 pub mod health;
+pub mod insights;
 pub mod mcp;
 pub mod notify;
 pub mod ops;
