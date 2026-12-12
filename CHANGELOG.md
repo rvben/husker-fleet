@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/).
+
+## [0.1.0] - 2026-12-12
+
+### Added
+
+- add Mission Control UI, live TUI, warm pools, MCP server, and sandbox DX ([c2dbcfc](https://github.com/rvben/husker-fleet/commit/c2dbcfc51167623b67ff116f396a0106f156fda3))
+- rename the scheduler and CLI to Husker Fleet ([6c9ee94](https://github.com/rvben/husker-fleet/commit/6c9ee94734bc80ef9a0f1fa8716180a49ba65e71))
+- schedule disposable jobs, sandboxes and CI runners on Husker ([f23b8d4](https://github.com/rvben/husker-fleet/commit/f23b8d4117fcc9957dbff40750cb6a3a76ad594a))
+
+### Fixed
+
+- allow a host-specific Linux guest boot timeout ([43c5c0d](https://github.com/rvben/husker-fleet/commit/43c5c0dbc3bd19566eb0838ab60b7e370583e5a2))
