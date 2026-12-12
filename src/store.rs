@@ -32,6 +32,8 @@ pub struct Lease {
     pub failed_at: Option<i64>,
     #[serde(default)]
     pub running_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_verified_at: Option<i64>,
     #[serde(default)]
     pub phase_changed_at: Option<i64>,
     #[serde(default)]
@@ -43,6 +45,10 @@ pub struct Lease {
     pub requirements: Option<Requirements>,
     #[serde(default, skip_serializing_if = "Placement::is_empty")]
     pub placement: Placement,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<placement::Decision>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decisions_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -627,11 +633,14 @@ impl Store {
             reserved_at: None,
             failed_at: None,
             running_since: None,
+            image_verified_at: None,
             phase_changed_at: Some(chrono::Utc::now().timestamp()),
             finished_at: None,
             profile: profile.clone(),
             requirements,
             placement: Placement::new(),
+            decisions: Vec::new(),
+            decisions_truncated: false,
             command: command.map(<[String]>::to_vec),
             command_timeout_secs: None,
             client: client.map(str::to_owned),
@@ -1031,6 +1040,10 @@ impl Store {
             .filter(|&i| leases[i].phase == "queued" && !leases[i].cancelled)
             .collect();
         let mut pending: Vec<Option<&Profile>> = vec![None; leases.len()];
+        let mut rejected = vec![std::collections::BTreeMap::new(); leases.len()];
+        let mut runs = None;
+        // Only attribute queue order when an award actually removes a fit.
+        let mut displaced = std::collections::HashMap::new();
         while !remaining.is_empty() {
             remaining.sort_by_key(|&i| {
                 let l = &leases[i];
@@ -1056,36 +1069,113 @@ impl Store {
                 now,
                 excluded,
             )?;
+            let mut alternatives = std::mem::take(&mut rejected[i]);
             if best.is_none() {
                 // Capacity can only decrease within this transaction. Re-sort a
                 // viable alternative at its priority, but keep the saved profile
                 // until that alternative actually gets the reservation.
                 for p in leases[i].alternatives(config) {
-                    if placement::evaluate(&tx, config, &leases, p, now, excluded)?
-                        .0
-                        .is_some()
-                    {
+                    let (fit, reasons) =
+                        placement::evaluate(&tx, config, &leases, p, now, excluded)?;
+                    if fit.is_some() {
                         pending[i] = Some(p);
                         break;
                     }
+                    alternatives.insert(p.id.clone(), reasons);
                 }
                 if pending[i].is_some() {
+                    if candidate.is_none() {
+                        alternatives.insert(leases[i].profile.id.clone(), decisions);
+                    }
+                    rejected[i] = alternatives;
                     remaining.push(i);
                     continue;
                 }
             }
-            let decisions = if best.is_none() && candidate.is_some() {
+            let mut decisions = if best.is_none() && candidate.is_some() {
+                alternatives.remove(&leases[i].profile.id);
                 placement::evaluate(&tx, config, &leases, &leases[i].profile, now, excluded)?.1
             } else {
                 decisions
             };
-            let changed = decisions != leases[i].placement;
+            for (id, info) in &mut decisions {
+                if matches!(
+                    info.reason.as_str(),
+                    "no_slots" | "insufficient_cpu" | "insufficient_memory" | "macos_limit"
+                ) {
+                    info.precedence = displaced.get(&(i, id.as_str())).cloned().or_else(|| {
+                        leases[i]
+                            .placement
+                            .get(id)
+                            .filter(|old| old.reason == info.reason)
+                            .and_then(|old| old.precedence.clone())
+                    });
+                }
+            }
+            let best = if best.is_some()
+                && !leases[i].key.starts_with("warm:")
+                && decisions
+                    .values()
+                    .filter(|d| d.projected_load.is_some())
+                    .count()
+                    > 1
+            {
+                let pinned = remaining
+                    .iter()
+                    .map(|&j| &leases[j])
+                    .filter(|l| !l.key.starts_with("warm:") && l.requirements.is_none())
+                    .map(|l| &l.profile);
+                if runs.is_none() {
+                    runs = Some(placement::recent_runs(&tx, now)?);
+                }
+                placement::choose(
+                    config,
+                    &leases,
+                    candidate.unwrap_or(&leases[i].profile),
+                    &mut decisions,
+                    runs.as_deref().expect("loaded above"),
+                    pinned,
+                )
+            } else {
+                best
+            };
             leases[i].placement = decisions;
             if let Some(h) = best {
                 if let Some(p) = candidate {
                     leases[i].profile = p.clone();
                 }
+                let before = placement::usage(&leases, h);
                 leases[i].host = Some(h.clone());
+                let after = placement::usage(&leases, h);
+                let winner = &leases[i];
+                let share = |l: &Lease| {
+                    active_by_owner
+                        .get(Self::queue_owner_key(l))
+                        .copied()
+                        .unwrap_or(0)
+                };
+                for &j in &remaining {
+                    let other = &leases[j];
+                    let p = &other.profile;
+                    if pending[j].is_some()
+                        || !p.hosts.contains(&h.id)
+                        || !before.fits(h, p)
+                        || after.fits(h, p)
+                    {
+                        continue;
+                    }
+                    let reason =
+                        if !winner.key.starts_with("warm:") && other.key.starts_with("warm:") {
+                            "real_demand"
+                        } else if winner.profile.priority > p.priority {
+                            "priority"
+                        } else if share(winner) < share(other) {
+                            "fair_share"
+                        } else {
+                            "fifo"
+                        };
+                    displaced.insert((j, h.id.as_str()), reason.to_owned());
+                }
                 // VM lifetime starts immediately before creation, not while waiting reserved.
                 leases[i].deadline = None;
                 leases[i].phase = "reserved".into();
@@ -1096,7 +1186,7 @@ impl Store {
                     .entry(Self::queue_owner_key(&leases[i]).to_owned())
                     .or_default() += 1;
             }
-            if changed || best.is_some() {
+            if leases[i].record_decision(now, alternatives) || best.is_some() {
                 tx.execute(
                     "UPDATE leases SET payload=?1 WHERE id=?2",
                     params![serde_json::to_string(&leases[i])?, leases[i].id],

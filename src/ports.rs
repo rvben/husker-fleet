@@ -1,5 +1,5 @@
 use crate::{
-    config::{Architecture, Config, GuestOs, Host},
+    config::{Architecture, Config, GuestOs, Host, HostBackend},
     store::{JobResult, Lease},
 };
 use anyhow::{Context, Result, ensure};
@@ -150,6 +150,25 @@ pub trait Backend: Sync {
     async fn runners(&self, lease: &Lease) -> Result<Vec<Runner>>;
     async fn runner(&self, lease: &Lease, id: u64) -> Result<Option<Runner>>;
     async fn delete_runner(&self, lease: &Lease, id: u64) -> Result<()>;
+}
+
+#[derive(clap::Args)]
+pub struct Onboard {
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    url: String,
+    #[arg(long)]
+    token_env: String,
+    /// Required for Linux workers that omit architecture from health.
+    #[arg(long)]
+    arch: Option<Architecture>,
+    #[arg(long)]
+    slots: std::num::NonZeroU32,
+    #[arg(long)]
+    cpus: std::num::NonZeroU32,
+    #[arg(long)]
+    memory_mib: std::num::NonZeroU32,
 }
 
 #[derive(Clone)]
@@ -339,6 +358,143 @@ impl HttpBackend {
             .transpose()?;
         Ok(backend)
     }
+    /// Probe only the named origin. Never infer budgets from live VM counts.
+    pub async fn onboard(&self, input: Onboard, existing: &[Host]) -> Result<Value> {
+        let endpoint = crate::config::worker_endpoint(&input.url, &input.token_env)?;
+        ensure!(crate::config::identifier(&input.id), "invalid worker ID");
+        for h in existing {
+            ensure!(
+                h.id != input.id && reqwest::Url::parse(&h.url)?.origin() != endpoint.origin(),
+                "worker ID or origin already in inventory"
+            );
+        }
+        let health: Value = self
+            .request(
+                Method::GET,
+                &input.url,
+                &input.token_env,
+                "/v1/health",
+                None,
+                false,
+            )
+            .await?
+            .context("missing worker health")?;
+        ensure!(health["status"] == "ok", "worker is not healthy");
+        let backend: HostBackend = serde_json::from_value(health["backend"].clone())
+            .map_err(|_| anyhow::anyhow!("unknown worker backend"))?;
+        let platform = match backend {
+            HostBackend::AppleVz => Some(Architecture::Arm64),
+            HostBackend::HyperV => Some(Architecture::X64),
+            HostBackend::Firecracker => None,
+        };
+        let reported: Option<Architecture> = serde_json::from_value(health["architecture"].clone())
+            .map_err(|_| anyhow::anyhow!("invalid worker architecture"))?;
+        let architecture = reported
+            .or(platform)
+            .or(input.arch)
+            .context("worker does not report architecture, supply --arch x64 or arm64")?;
+        ensure!(
+            [platform, input.arch]
+                .into_iter()
+                .flatten()
+                .all(|a| a == architecture),
+            "worker architecture mismatch"
+        );
+        let host = Host {
+            id: input.id,
+            url: input.url,
+            token_env: input.token_env,
+            slots: input.slots.get(),
+            cpus: input.cpus.get(),
+            memory_mib: input.memory_mib.get(),
+            backend,
+            architecture,
+            linux_vmm: Default::default(),
+        };
+        let api = self.probe_host(&host, Some(&health), true, true).await;
+        ensure!(
+            api.inventory_accessible
+                && api.hard_expiry_api
+                && api.session_submission_api
+                && api.readiness_api,
+            "worker inventory or required VM lifecycle API unavailable"
+        );
+        let mut capabilities = serde_json::Map::new();
+        for key in [
+            "fork",
+            "snapshot",
+            "oci_import",
+            "port_forward",
+            "bridged_net",
+            "fork_network",
+        ] {
+            capabilities.insert(key.into(), json!(health["capabilities"][key].as_bool()));
+        }
+        let entry = format!("[[hosts]]\n{}", toml::to_string(&host)?);
+        Ok(json!({"host":host,"toml":entry,"api":api,"capabilities":capabilities}))
+    }
+
+    async fn probe_host(
+        &self,
+        host: &Host,
+        health: Option<&Value>,
+        jobs: bool,
+        sandboxes: bool,
+    ) -> HostProbe {
+        let schema = self
+            .request::<Value>(
+                Method::GET,
+                &host.url,
+                &host.token_env,
+                "/api-docs/openapi.json",
+                None,
+                false,
+            )
+            .await
+            .ok()
+            .flatten();
+        HostProbe {
+            host: host.id.clone(),
+            healthy_backend: health
+                .is_some_and(|h| h["status"] == "ok" && h["backend"] == host.backend.api_name()),
+            inventory_accessible: self.inventory(host).await.is_ok(),
+            hard_expiry_api: schema.as_ref().is_some_and(|s| {
+                s.pointer("/components/schemas/CreateVmApiRequest")
+                    .is_some_and(|request| {
+                        schema_property(s, request, "expires_after_secs", 0)
+                            && schema_property(s, request, "owner", 0)
+                    })
+                    && s.pointer("/paths/~1v1~1vms/post").is_some()
+            }),
+            session_submission_api: schema.as_ref().is_some_and(|s| {
+                s.pointer("/paths/~1v1~1vms~1{name}~1session-submissions/post")
+                    .is_some()
+            }),
+            readiness_api: schema
+                .as_ref()
+                .is_some_and(|s| s.pointer("/paths/~1v1~1vms~1{name}~1ready/get").is_some()),
+            job_session_api: jobs.then(|| {
+                schema.as_ref().is_some_and(|s| {
+                    s.pointer("/paths/~1v1~1vms~1{name}~1sessions/get")
+                        .is_some()
+                        && s.pointer("/paths/~1v1~1vms~1{name}~1sessions~1{id}~1events/get")
+                            .is_some()
+                })
+            }),
+            sandbox_api: sandboxes.then(|| {
+                schema.as_ref().is_some_and(|s| {
+                    [
+                        "/paths/~1v1~1vms~1{name}~1sessions~1{id}~1cancel/post",
+                        "/paths/~1v1~1vms~1{name}~1files~1read/post",
+                        "/paths/~1v1~1vms~1{name}~1files~1write/post",
+                    ]
+                    .iter()
+                    .all(|path| s.pointer(path).is_some())
+                })
+            }),
+        }
+    }
+
     /// GET-only connectivity and API contract checks. Does not prove image readiness,
     /// guest protocol compatibility, spare capacity, or GitHub write permissions.
     pub async fn probe(&self, config: &Config) -> Result<ProbeReport> {
@@ -360,67 +516,21 @@ impl HttpBackend {
                 .await
                 .ok()
                 .flatten();
-            let schema = self
-                .request::<Value>(
-                    Method::GET,
-                    &host.url,
-                    &host.token_env,
-                    "/api-docs/openapi.json",
-                    None,
-                    false,
+            let profiles = || {
+                config
+                    .profiles
+                    .iter()
+                    .filter(|p| p.hosts.contains(&host.id))
+            };
+            report.hosts.push(
+                self.probe_host(
+                    host,
+                    health.as_ref(),
+                    profiles().any(|p| p.standalone()),
+                    profiles().any(|p| p.sandbox),
                 )
-                .await
-                .ok()
-                .flatten();
-            report.hosts.push(HostProbe {
-                host: host.id.clone(),
-                healthy_backend: health.as_ref().is_some_and(|h| {
-                    h["status"] == "ok" && h["backend"] == host.backend.api_name()
-                }),
-                inventory_accessible: self.inventory(host).await.is_ok(),
-                hard_expiry_api: schema.as_ref().is_some_and(|s| {
-                    s.pointer("/components/schemas/CreateVmApiRequest")
-                        .is_some_and(|request| {
-                            schema_property(s, request, "expires_after_secs", 0)
-                                && schema_property(s, request, "owner", 0)
-                        })
-                        && s.pointer("/paths/~1v1~1vms/post").is_some()
-                }),
-                session_submission_api: schema.as_ref().is_some_and(|s| {
-                    s.pointer("/paths/~1v1~1vms~1{name}~1session-submissions/post")
-                        .is_some()
-                }),
-                readiness_api: schema
-                    .as_ref()
-                    .is_some_and(|s| s.pointer("/paths/~1v1~1vms~1{name}~1ready/get").is_some()),
-                job_session_api: config
-                    .profiles
-                    .iter()
-                    .any(|p| p.standalone() && p.hosts.contains(&host.id))
-                    .then(|| {
-                        schema.as_ref().is_some_and(|s| {
-                            s.pointer("/paths/~1v1~1vms~1{name}~1sessions/get")
-                                .is_some()
-                                && s.pointer("/paths/~1v1~1vms~1{name}~1sessions~1{id}~1events/get")
-                                    .is_some()
-                        })
-                    }),
-                sandbox_api: config
-                    .profiles
-                    .iter()
-                    .any(|p| p.sandbox && p.hosts.contains(&host.id))
-                    .then(|| {
-                        schema.as_ref().is_some_and(|s| {
-                            [
-                                "/paths/~1v1~1vms~1{name}~1sessions~1{id}~1cancel/post",
-                                "/paths/~1v1~1vms~1{name}~1files~1read/post",
-                                "/paths/~1v1~1vms~1{name}~1files~1write/post",
-                            ]
-                            .iter()
-                            .all(|path| s.pointer(path).is_some())
-                        })
-                    }),
-            });
+                .await,
+            );
         }
         for profile in config.profiles.iter().filter(|p| !p.standalone()) {
             if profile.gitea.is_some() {

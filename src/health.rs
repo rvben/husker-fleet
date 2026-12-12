@@ -29,6 +29,7 @@ pub struct Report {
     /// Ready pre-warmed standby sandboxes by profile ID.
     #[serde(default)]
     pub warm_pool: BTreeMap<String, usize>,
+    pub warm_pool_target: BTreeMap<String, usize>,
     pub hosts: Vec<Capacity>,
     pub timings: BTreeMap<&'static str, Timing>,
 }
@@ -163,10 +164,15 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
     let mut oldest_queue_seconds = 0;
     let mut sandboxes = BTreeMap::new();
     let mut sandbox_failures = BTreeMap::new();
+    let mut warm_pool_target = BTreeMap::new();
     let mut warm_pool: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(cfg) = &inventory {
         for p in cfg.profiles.iter().filter(|p| p.sandbox && p.warm_pool > 0) {
             warm_pool.entry(p.id.clone()).or_insert(0);
+            warm_pool_target.insert(
+                p.id.clone(),
+                crate::controller::warm_target(p, &leases, now),
+            );
         }
     }
     for lease in &leases {
@@ -345,6 +351,7 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         sandboxes,
         sandbox_failures,
         warm_pool,
+        warm_pool_target,
         hosts,
         timings,
     })
@@ -430,6 +437,16 @@ pub fn metrics(report: &Report) -> String {
             format!(
                 "runner_fleet_sandbox_failures{{failure={}}} {count}",
                 label(failure)
+            ),
+        );
+    }
+    for (profile, target) in &report.warm_pool_target {
+        add(
+            "runner_fleet_warm_pool_target",
+            "gauge",
+            format!(
+                "runner_fleet_warm_pool_target{{profile={}}} {target}",
+                label(profile)
             ),
         );
     }

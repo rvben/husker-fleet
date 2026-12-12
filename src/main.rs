@@ -37,6 +37,8 @@ struct Cli {
 enum Command {
     /// Initialize a new private ledger. Never run this to recover an existing fleet.
     Init,
+    /// Discover a worker and print a proposed inventory entry using GET requests only.
+    Onboard(husker_fleet::ports::Onboard),
     /// Validate the central inventory without credentials or network access.
     Check,
     /// Check remote connectivity/API contracts with GET requests only; does not allocate runners.
@@ -81,7 +83,7 @@ enum Command {
     },
     /// Show local worker budgets and estimated profile placement as JSON.
     Capacity,
-    /// Explain the last placement attempt for a lease as JSON.
+    /// Explain scheduling decisions for a lease as JSON.
     Explain { id: String },
     /// Print the durable queue and lifecycle observations as JSON.
     Status,
@@ -395,6 +397,23 @@ async fn main() -> Result<()> {
         print!("{summary}");
         return Ok(());
     }
+    if let Command::Onboard(input) = cli.command {
+        let hosts = if cli.config.try_exists()? {
+            load(&cli.config)?.hosts
+        } else {
+            Vec::new()
+        };
+        let plan = HttpBackend::new()?.onboard(input, &hosts).await?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+        } else {
+            print!(
+                "{}",
+                plan["toml"].as_str().context("missing inventory entry")?
+            );
+        }
+        return Ok(());
+    }
     if matches!(cli.command, Command::Check) {
         load(&cli.config)?;
         println!("Inventory valid. No external systems contacted.");
@@ -674,6 +693,7 @@ async fn main() -> Result<()> {
     };
     match cli.command {
         Command::Check
+        | Command::Onboard(_)
         | Command::Probe
         | Command::Init
         | Command::Top
@@ -742,6 +762,9 @@ async fn main() -> Result<()> {
                 "host": lease.host.map(|h| h.id),
                 "placement": (!lease.placement.is_empty()).then_some(lease.placement),
                 "issue": lease.issue,
+                "enqueued_at":lease.enqueued_at, "failure":lease.failure,"failed_at":lease.failed_at,
+                "decisions":lease.decisions,"decisions_truncated":lease.decisions_truncated,
+                "image_verified_at":lease.image_verified_at,
                 "claimed_at": lease.claimed_at,
                 "reserved_at": lease.reserved_at
             });

@@ -183,6 +183,9 @@ pub struct Profile {
     /// for instant leasing. Only valid on `sandbox = true` profiles.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub warm_pool: u32,
+    /// Use warm_pool as an upper bound on demand-driven standby capacity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adaptive_warm_pool: bool,
     /// Scheduling priority (0..=100, higher is scheduled first). Defaults to 50.
     #[serde(
         default = "default_priority",
@@ -348,6 +351,28 @@ fn environment_key(s: &str) -> bool {
         && !s.as_bytes()[0].is_ascii_digit()
 }
 
+pub fn worker_endpoint(origin: &str, token_env: &str) -> Result<reqwest::Url> {
+    ensure!(
+        environment_key(token_env),
+        "invalid host token environment key"
+    );
+    let url = reqwest::Url::parse(origin)?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"));
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        "Husker requires HTTPS or a loopback HTTP tunnel"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "Husker URL must be an origin without credentials, path, query or fragment"
+    );
+    Ok(url)
+}
+
 impl Config {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -433,27 +458,10 @@ impl Config {
                 h.slots > 0 && h.cpus > 0 && h.memory_mib > 0,
                 "host budgets must be positive"
             );
-            ensure!(
-                environment_key(&h.token_env),
-                "invalid host token environment key"
-            );
-            let url = reqwest::Url::parse(&h.url)?;
+            let url = worker_endpoint(&h.url, &h.token_env)?;
             ensure!(
                 origins.insert(url.origin().ascii_serialization()),
                 "host URLs must identify distinct daemons"
-            );
-            let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"));
-            ensure!(
-                url.scheme() == "https" || (url.scheme() == "http" && loopback),
-                "Husker requires HTTPS or a loopback HTTP tunnel"
-            );
-            ensure!(
-                url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && url.path() == "/",
-                "Husker URL must be an origin without credentials, path, query or fragment"
             );
         }
         let mut profiles = HashSet::new();
@@ -467,6 +475,10 @@ impl Config {
             ensure!(
                 p.capabilities.is_empty() || (p.sandbox && valid_capabilities(&p.capabilities)),
                 "capabilities require a sandbox and at most 32 unique identifiers"
+            );
+            ensure!(
+                !p.adaptive_warm_pool || p.warm_pool > 0,
+                "adaptive_warm_pool requires a positive warm_pool limit"
             );
             if p.warm_pool > 0 {
                 ensure!(

@@ -421,6 +421,61 @@
     }).join(" · ");
   }
 
+  const schedulingHints = {
+    host_inventory_unavailable: "Check worker connectivity and credentials.",
+    untracked_fleet_vm: "Reconcile the worker inventory with the ledger.",
+    drained: "Check the drain before returning this worker to service.",
+    circuit_open: "Check worker failures before retrying.",
+    memory_backoff: "The worker refused memory. Wait for backoff or reduce the request.",
+    insufficient_memory: "Review memory requests and available capacity.",
+    insufficient_cpu: "Review CPU requests and available capacity.",
+    no_slots: "Check running leases and pending cleanup.",
+    macos_limit: "Check for another eligible Mac.",
+    incompatible: "Verify the guest platform and worker backend.",
+    unknown_host: "Check the profile's allowed workers.",
+    image_check_failed: "Verify the guest image, marker and runner account.",
+    boot_timed_out: "Check guest boot logs and the worker timeout.",
+    demand_revalidation_pending: "Waiting for a fresh job observation.",
+  };
+
+  function decisionHistory(lease) {
+    const entries = [];
+    function add(at, label, details = "") {
+      const stamp = at > 0 ? new Date(at * 1000).toISOString().slice(5,19).replace("T"," ") : "n/a";
+      entries.push(`<li><time class="mono">${esc(stamp)}</time><div><strong>${esc(label)}</strong>${details}</div></li>`);
+    }
+    const decisions = lease.decisions || [];
+    if (lease.enqueued_at > 0) add(lease.enqueued_at, lease.claimed_at || leaseKind(lease) === "warm" ? "Standby queued" : "Queued");
+    for (const event of decisions) {
+      const selected = Object.values(event.placement).some(c => c.reason === "selected");
+      const groups = [[event.profile,event.placement], ...Object.entries(event.alternatives || {})];
+      const details = groups.map(([profile, workers]) => {
+        const lines = Object.entries(workers).map(([id,c]) => {
+          const order = c.precedence ? ` (${c.precedence.replaceAll("_"," ")} took precedence)` : "";
+          const median = c.median_seconds == null ? "" : ` · median ${fmtDur(c.median_seconds)}`;
+          const hint = c.reason === "selected" && c.selection ? ` · ${c.selection.replaceAll("_"," ")}` : "";
+          return `<div>${esc(id)} · ${esc(c.reason.replaceAll("_"," ") + order + median + hint)}</div>`;
+        });
+        return `${groups.length > 1 ? esc(profile) : ""}${lines.join("")}`;
+      });
+      add(event.at, `${selected ? "Reserved" : "Waiting"} · ${event.profile} · priority ${event.priority}`, details.join(""));
+    }
+    if (!decisions.length && lease.reserved_at) add(lease.reserved_at, "Reserved");
+    if (lease.image_verified_at) add(lease.image_verified_at, "Image preflight passed");
+    if (lease.claimed_at) add(lease.claimed_at, "Standby claimed");
+    if (lease.failure) add(lease.failed_at, lease.failure.replaceAll("_"," "));
+    if (lease.finished_at) add(lease.finished_at, "Finished");
+    const reasons = [lease.failure, lease.issue];
+    if (lease.phase === "queued" && !lease.cancelled) {
+      reasons.push(...Object.values(lease.placement || {}).map(c => c.reason));
+    }
+    const hints = [...new Set(reasons.map(key => schedulingHints[key]).filter(Boolean))];
+    const note = lease.decisions_truncated ? "Showing the last 32 decisions." : decisions.length ? "" : "No scheduling history recorded.";
+    return `<h3>Scheduling history <small>UTC</small></h3>
+      ${note ? `<p>${note}</p>` : ""}<ol>${entries.join("")}</ol>
+      ${hints.map(hint => `<p>${esc(hint)}</p>`).join("")}`;
+  }
+
   function drawerFields(lease) {
     return [
       ["phase", "Phase", lease.phase],
@@ -465,6 +520,7 @@
       }
       const btn = $("#drawer-cancel-btn");
       if (btn) btn.hidden = !canCancel;
+      $("#drawer-history").innerHTML = decisionHistory(lease);
       const raw = $("#drawer-raw");
       if (raw) raw.textContent = JSON.stringify(lease, null, 2);
       return;
@@ -472,6 +528,7 @@
 
     $("#drawer-body").innerHTML = `
       <div class="badge badge-warn" id="drawer-gone" hidden>Lease is no longer in the live window</div>
+      <section id="drawer-history">${decisionHistory(lease)}</section>
       <div class="kv-grid" id="drawer-kv">
         ${fields.map(([k, label, v]) => `<div class="kv-k">${esc(label)}</div><div class="kv-v mono" data-kv="${esc(k)}">${esc(v)}</div>`).join("")}
       </div>

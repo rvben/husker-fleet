@@ -60,30 +60,88 @@ impl Requirements {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precedence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_load: Option<(u64, u64)>,
 }
 
 pub type Placement = BTreeMap<String, Candidate>;
 
-#[derive(Default, Serialize)]
-struct Usage {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Decision {
+    pub at: i64,
+    pub profile: String,
+    pub priority: u8,
+    pub placement: Placement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternatives: BTreeMap<String, Placement>,
+}
+
+impl Lease {
+    pub(super) fn record_decision(
+        &mut self,
+        now: i64,
+        alternatives: BTreeMap<String, Placement>,
+    ) -> bool {
+        if self.decisions.last().is_some_and(|last| {
+            last.profile == self.profile.id
+                && last.priority == self.profile.priority
+                && last.placement == self.placement
+                && last.alternatives == alternatives
+        }) {
+            return false;
+        }
+        if self.decisions.len() >= 32 {
+            self.decisions.remove(0);
+            self.decisions_truncated = true;
+        }
+        self.decisions.push(Decision {
+            at: now,
+            profile: self.profile.id.clone(),
+            priority: self.profile.priority,
+            placement: self.placement.clone(),
+            alternatives,
+        });
+        true
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(super) struct Usage {
     slots: u64,
     cpus: u64,
     memory_mib: u64,
     macos: u64,
 }
 
-fn usage(leases: &[Lease], host: &Host) -> Usage {
+impl Usage {
+    fn add(&mut self, p: &Profile) {
+        self.slots += 1;
+        self.cpus += u64::from(p.cpus);
+        self.memory_mib += u64::from(p.memory_mib);
+        self.macos += u64::from(p.os == GuestOs::Macos);
+    }
+
+    pub(super) fn fits(&self, h: &Host, p: &Profile) -> bool {
+        self.slots < u64::from(h.slots)
+            && self.cpus + u64::from(p.cpus) <= u64::from(h.cpus)
+            && self.memory_mib + u64::from(p.memory_mib) <= u64::from(h.memory_mib)
+            && (p.os != GuestOs::Macos || self.macos < 2)
+    }
+}
+
+pub(super) fn usage(leases: &[Lease], host: &Host) -> Usage {
     let mut used = Usage::default();
     for l in leases
         .iter()
         .filter(|l| !l.terminal() && l.host.as_ref().is_some_and(|h| h.id == host.id))
     {
-        used.slots += 1;
-        used.cpus += u64::from(l.profile.cpus);
-        used.memory_mib += u64::from(l.profile.memory_mib);
-        used.macos += u64::from(l.profile.os == GuestOs::Macos);
+        used.add(&l.profile);
     }
     used
 }
@@ -159,6 +217,9 @@ pub(super) fn evaluate<'a>(
             id.clone(),
             Candidate {
                 reason: reason.into(),
+                precedence: None,
+                selection: None,
+                median_seconds: None,
                 projected_load,
             },
         );
@@ -169,6 +230,132 @@ pub(super) fn evaluate<'a>(
         candidate.reason = "selected".into();
     }
     Ok((best.map(|(h, _)| h), decisions))
+}
+
+/// Read once per admission pass. Bound work under the write lock regardless
+/// of ledger size. Runner exit measures occupancy, not CI job success.
+pub(super) fn recent_runs(db: &Connection, now: i64) -> Result<Vec<Lease>> {
+    let mut stmt = db.prepare(
+        "SELECT payload FROM (SELECT payload FROM leases ORDER BY seq DESC LIMIT 256)
+        WHERE json_extract(payload,'$.outcome') IN ('job_succeeded','runner_exited')",
+    )?;
+    let mut runs = Vec::new();
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let l: Lease = serde_json::from_str(&row?)?;
+        if l.terminal()
+            && !l.cancelled
+            && l.failed_at.is_none()
+            && l.finished_at
+                .is_some_and(|t| t <= now && t >= now.saturating_sub(30 * 86400))
+        {
+            runs.push(l);
+        }
+    }
+    Ok(runs)
+}
+
+fn median(runs: &[Lease], p: &Profile, h: &Host) -> Option<i64> {
+    let mut durations: Vec<_> = runs
+        .iter()
+        .filter_map(|l| {
+            let old = l.host.as_ref()?;
+            let (start, end) = (l.running_since?, l.finished_at?);
+            (old.id == h.id
+                && old.url == h.url
+                && old.backend == h.backend
+                && old.linux_vmm == h.linux_vmm
+                && start > 0
+                && end > start
+                && l.profile.repository == p.repository
+                && l.profile.guest_spec_matches(p))
+            .then(|| end - start)
+        })
+        .collect();
+    if durations.len() < 3 {
+        return None;
+    }
+    durations.sort_unstable();
+    Some(durations[(durations.len() - 1) / 2])
+}
+
+/// Keep a flexible reservation from consuming the last fit for another
+/// queued job. Only compare workers that passed the ordinary admission checks.
+pub(super) fn choose<'a, 'b>(
+    config: &'a Config,
+    active: &[Lease],
+    p: &Profile,
+    decisions: &mut Placement,
+    runs: &[Lease],
+    pinned: impl Iterator<Item = &'b Profile> + Clone,
+) -> Option<&'a Host> {
+    let mut options = Vec::new();
+    for host in &config.hosts {
+        let Some(load) = decisions.get(&host.id).and_then(|d| d.projected_load) else {
+            continue;
+        };
+        let mut before = usage(active, host);
+        let mut after = before;
+        after.add(p);
+        let mut blocked = 0;
+        for other in pinned.clone() {
+            if other.hosts.len() != 1
+                || other.hosts[0] != host.id
+                || !other.compatible_with(host)
+                || !before.fits(host, other)
+            {
+                continue;
+            }
+            before.add(other);
+            if after.fits(host, other) {
+                after.add(other);
+            } else {
+                blocked += 1;
+            }
+        }
+        options.push((host, blocked, load));
+    }
+    options.sort_by(|(a, x, l), (b, y, r)| {
+        x.cmp(y)
+            .then_with(|| reservation_cmp(*l, *r))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let &(first, cost, load) = options.first()?;
+    let tied: Vec<_> = options
+        .iter()
+        .take_while(|(_, n, l)| *n == cost && reservation_cmp(*l, load).is_eq())
+        .map(|(h, _, _)| *h)
+        .collect();
+    // Incomplete comparisons fall back to deterministic host order.
+    let mut chosen = first;
+    let mut runtime = false;
+    if tied.len() > 1
+        && let Some(mut times) = tied
+            .iter()
+            .map(|&h| median(runs, p, h).map(|t| (t, h)))
+            .collect::<Option<Vec<_>>>()
+    {
+        times.sort_by_key(|(t, _)| *t);
+        chosen = times[0].1;
+        runtime = times[0].0 != times.last()?.0;
+        for (t, h) in times {
+            decisions.get_mut(&h.id)?.median_seconds = Some(t);
+        }
+    }
+    for (host, _, _) in &options {
+        if let Some(d) = decisions.get_mut(&host.id) {
+            if host.id == chosen.id {
+                d.reason = "selected".into();
+                if runtime {
+                    d.selection = Some("shorter_runtime".into());
+                } else if options.iter().any(|(_, n, _)| *n > cost) {
+                    d.selection = Some("preserve_capacity".into());
+                }
+            } else {
+                d.reason = "eligible".into();
+            }
+        }
+    }
+    Some(chosen)
 }
 
 impl Lease {

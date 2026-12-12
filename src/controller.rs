@@ -6,6 +6,37 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 
+/// Peak admitted client demand in any minute of the last fifteen minutes.
+/// Count a claimed standby at claim time. Replenishment cannot feed itself.
+pub(crate) fn warm_target(p: &crate::config::Profile, leases: &[Lease], now: i64) -> usize {
+    let cap = p.warm_pool as usize;
+    if !p.adaptive_warm_pool {
+        return cap;
+    }
+    let mut times: Vec<_> = leases
+        .iter()
+        .filter(|l| {
+            l.client.is_some()
+                && l.reserved_at.is_some_and(|t| t > 0 && t <= now)
+                && l.profile.guest_spec_matches(p)
+        })
+        .map(|l| l.claimed_at.unwrap_or(l.enqueued_at))
+        .filter(|&t| t > 0 && t > now.saturating_sub(900) && t <= now)
+        .collect();
+    times.sort_unstable();
+    let (mut start, mut peak) = (0, 0);
+    for (i, &time) in times.iter().enumerate() {
+        while time - times[start] >= 60 {
+            start += 1;
+        }
+        peak = peak.max(i + 1 - start);
+        if peak >= cap {
+            return cap;
+        }
+    }
+    peak
+}
+
 /// Whether the controller should tick again before its interval has passed,
 /// so a sandbox or direct job does not wait out an idle interval at each step.
 /// `before` and `settled` are the standalone work around the last tick,
@@ -426,7 +457,7 @@ impl<B: Backend> Controller<B> {
                 }
                 matching_warm.push(l);
             }
-            let target = profile.warm_pool as usize;
+            let target = warm_target(profile, &leases, now);
             if matching_warm.len() < target {
                 for _ in matching_warm.len()..target {
                     self.store.enqueue_warm(profile)?;
@@ -808,6 +839,7 @@ impl<B: Backend> Controller<B> {
                     return Ok(());
                 }
                 self.backend.preflight(l).await?;
+                l.image_verified_at = Some(now + started.elapsed().as_secs() as i64);
                 if let Some(host) = &l.host {
                     let _ = self.store.clear_host_circuit(&host.id);
                 }

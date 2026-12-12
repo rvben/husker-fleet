@@ -206,3 +206,129 @@ fn placement_records_drain_pressure_and_projected_load_at_decision_time() {
     assert_eq!(decision(&store, &second.id)["b"]["reason"], "selected");
     assert_eq!(decision(&store, &first.id), original);
 }
+
+#[test]
+fn admission_history_survives_restart_and_reports_who_won_the_last_slot() {
+    let mut c = config();
+    c.hosts[0].slots = 1;
+    c.profiles[0].hosts = vec!["a".into()];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let mut s = Store::init(&path).unwrap();
+    let waiting = s.enqueue(&c.profiles[0], "waiting").unwrap();
+    s.drain("a", true).unwrap();
+    s.admit(&c, NOW).unwrap();
+    s.admit(&c, NOW + 1).unwrap();
+    s.drain("a", false).unwrap();
+    let mut urgent = c.profiles[0].clone();
+    urgent.priority = 99;
+    let winner = s.enqueue(&urgent, "urgent").unwrap();
+    s.admit(&c, NOW + 2).unwrap();
+    let mut held = s.lease(&winner.id).unwrap().unwrap();
+    held.phase = "finished".into();
+    s.save_at(&held, NOW + 10).unwrap();
+    s.admit(&c, NOW + 10).unwrap();
+    drop(s);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
+        .arg("--state")
+        .arg(path)
+        .args(["explain", &waiting.id])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let events = report["decisions"].as_array().expect("decision history");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["at"], NOW);
+    assert_eq!(events[0]["placement"]["a"]["reason"], "drained");
+    assert_eq!(events[1]["placement"]["a"]["reason"], "no_slots");
+    assert_eq!(events[1]["placement"]["a"]["precedence"], "priority");
+    assert_eq!(events[2]["placement"]["a"]["reason"], "selected");
+    assert_eq!(events[2]["at"], NOW + 10);
+    assert!(!report.to_string().contains(&winner.id));
+}
+
+#[test]
+fn flexible_work_preserves_the_only_available_worker_for_a_restricted_job() {
+    let mut c = config();
+    for h in &mut c.hosts {
+        h.slots = 1;
+    }
+    let mut s = Store::memory().unwrap();
+    s.enqueue(&c.profiles[0], "flexible").unwrap();
+    let mut special = c.profiles[0].clone();
+    special.hosts = vec!["a".into()];
+    s.enqueue(&special, "restricted").unwrap();
+    s.admit(&c, NOW).unwrap();
+    assert_eq!(placements(&s), ["b", "a"]);
+    let first = serde_json::to_value(&s.all().unwrap()[0]).unwrap();
+    assert_eq!(first["placement"]["b"]["selection"], "preserve_capacity");
+}
+
+#[test]
+fn comparable_successes_break_load_ties_without_overriding_availability() {
+    for (count, drained, expected) in [(2, false, "a"), (3, false, "b"), (3, true, "a")] {
+        let c = config();
+        let mut s = Store::memory().unwrap();
+        for host in &c.hosts {
+            for n in 0..count {
+                let mut l = s
+                    .enqueue(&c.profiles[0], &format!("{}-{n}", host.id))
+                    .unwrap();
+                l.host = Some(host.clone());
+                l.phase = "finished".into();
+                l.outcome = Some("runner_exited".into());
+                let duration = if host.id == "a" { 90 } else { 30 };
+                l.running_since = Some(NOW - 100 - duration);
+                l.reserved_at = Some(NOW - 110 - duration);
+                s.save_at(&l, NOW - 100).unwrap();
+            }
+        }
+        s.drain("b", drained).unwrap();
+        let job = s.enqueue(&c.profiles[0], "job").unwrap();
+        s.admit(&c, NOW).unwrap();
+        let lease = s.lease(&job.id).unwrap().unwrap();
+        assert_eq!(lease.host.as_ref().unwrap().id, expected);
+        if expected == "b" {
+            let d = serde_json::to_value(&lease.placement).unwrap();
+            assert_eq!(d["b"]["median_seconds"], 30);
+            assert_eq!(d["b"]["selection"], "shorter_runtime");
+        }
+    }
+}
+
+#[test]
+fn flexible_work_preserves_capacity_for_a_burst_of_pinned_jobs() {
+    let mut c = config();
+    for h in &mut c.hosts {
+        h.slots = 2;
+    }
+    let mut s = Store::memory().unwrap();
+    s.enqueue(&c.profiles[0], "flexible").unwrap();
+    let mut pinned = c.profiles[0].clone();
+    pinned.hosts = vec!["a".into()];
+    s.enqueue(&pinned, "first").unwrap();
+    s.enqueue(&pinned, "second").unwrap();
+    s.admit(&c, NOW).unwrap();
+    assert_eq!(placements(&s), ["b", "a", "a"]);
+}
+
+#[test]
+fn repeated_worker_changes_leave_bounded_history_and_a_visible_cutoff() {
+    let c = config();
+    let mut store = Store::memory().unwrap();
+    let mut job = c.profiles[0].clone();
+    job.hosts = vec!["a".into()];
+    job.memory_mib = 16384;
+    let id = store.enqueue(&job, "waiting").unwrap().id;
+    for n in 0..35 {
+        store.drain("a", n % 2 == 0).unwrap();
+        store.admit(&c, NOW + n).unwrap();
+    }
+    let record = store.lease(&id).unwrap().unwrap();
+    assert!(record.decisions_truncated);
+    assert_eq!(record.decisions.len(), 32);
+    assert_eq!(record.decisions[0].at, NOW + 3);
+    assert_eq!(record.decisions[31].at, NOW + 34);
+    assert_eq!(record.placement["a"].reason, "drained");
+}

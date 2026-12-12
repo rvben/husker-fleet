@@ -1296,3 +1296,44 @@ html, body {
     padding-inline: 9px;
   }
 }
+
+#drawer-history {
+  font-size: 13px;
+  line-height: 1.5;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 16px;
+  overflow-wrap: anywhere;
+}
+#drawer-history h3 {
+  font-size: 14px;
+  margin: 0;
+}
+#drawer-history small,
+#drawer-history time {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+#drawer-history ol {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+#drawer-history li {
+  display: grid;
+  grid-template-columns: 102px 1fr;
+  gap: 12px;
+  color: var(--ink-secondary);
+  padding-block: 5px;
+}
+#drawer-history strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+#drawer-history p {
+  margin: 10px 0 0;
+  color: var(--ink-secondary);
+}
+@media (max-width: 440px) {
+  #drawer-history li { grid-template-columns: 1fr; gap: 1px; }
+}

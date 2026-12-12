@@ -205,6 +205,7 @@ async fn warm_pool_boots_claims_instantly_and_survives_stale_controller_save() {
         .into_iter()
         .find(|l| l.key.starts_with("warm:"))
         .unwrap();
+    assert_eq!(json!(stale_warm)["image_verified_at"], now + 2);
     let orig_enqueued = stale_warm.enqueued_at;
     let orig_running = stale_warm.running_since;
 
@@ -427,6 +428,12 @@ async fn circuit_breaker_ignores_image_errors_but_opens_on_host_failures() {
         !ctrl.store.host_circuit_open("h1", now + 40).unwrap(),
         "profile image_check_failed must not open host circuit breaker"
     );
+    let failed = ctrl.store.all().unwrap();
+    assert_eq!(failed.len(), 3);
+    for l in failed {
+        assert_eq!(l.failure.as_deref(), Some("image_check_failed"));
+        assert!(json!(l)["image_verified_at"].is_null());
+    }
 
     // 3 host-attributable failures DO open the host circuit and route around h1.
     let p2 = sandbox_profile("agent-box", vec!["h1", "h2"], 0, 50);
@@ -5761,6 +5768,14 @@ async fn capability_admission_rechecks_approved_profiles_when_first_choice_is_bl
             "inventory exclusion = {excluded}"
         );
         assert_eq!(current.profile.id, "large");
+        assert_eq!(
+            json!(current)["decisions"][0]["alternatives"]["small"]["h1"]["reason"],
+            if excluded {
+                "untracked_fleet_vm"
+            } else {
+                "drained"
+            }
+        );
         assert_eq!(current.host.unwrap().id, "h2");
     }
 }
@@ -5845,4 +5860,61 @@ async fn idle_standby_on_an_alternative_host_yields_to_queued_requirements() {
     let lease = ctrl.store.lease(&first.id).unwrap().unwrap();
     assert_eq!(lease.profile.id, "large");
     assert_eq!(lease.host.unwrap().id, "h2");
+}
+
+#[tokio::test]
+async fn adaptive_pool_tracks_real_bursts_and_retires_idle_standby() {
+    let mut raw = json!(sandbox_profile("adaptive", vec!["h1"], 2, 50));
+    raw["adaptive_warm_pool"] = json!(true);
+    raw["lifetime_secs"] = json!(3600);
+    let p: Profile = serde_json::from_value(raw).unwrap();
+    let cfg = two_host_config(vec![p.clone()]);
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    ctrl.store
+        .observation("controller:last_valid_inventory", &json!(cfg))
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    ctrl.tick(&cfg, now).await.unwrap();
+    assert!(
+        ctrl.store.all().unwrap().is_empty(),
+        "idle pool must start empty"
+    );
+    let client = ApiClient {
+        id: "agents".into(),
+        token_env: "TOK".into(),
+        profiles: vec![p.id.clone()],
+        max_sandboxes: 4,
+    };
+    for n in 0..3 {
+        let request = ctrl
+            .store
+            .sandbox(&p, &client, &format!("request-{n}"))
+            .unwrap();
+        ctrl.store.admit(&cfg, now + 1).unwrap();
+        let mut done = ctrl.store.lease(&request.id).unwrap().unwrap();
+        done.phase = "finished".into();
+        ctrl.store.save_at(&done, now + 2).unwrap();
+    }
+    for t in 3..6 {
+        ctrl.tick(&cfg, now + t).await.unwrap();
+    }
+    let report = health::report(&ctrl.store, now + 6).unwrap();
+    assert_eq!(report.warm_pool["adaptive"], 2);
+    assert_eq!(json!(report)["warm_pool_target"]["adaptive"], 2);
+    ctrl.tick(&cfg, now + 910).await.unwrap();
+    assert!(
+        ctrl.store
+            .all()
+            .unwrap()
+            .iter()
+            .all(|l| l.terminal() || l.cancelled)
+    );
+    let idle = health::report(&ctrl.store, now + 911).unwrap();
+    assert_eq!(json!(idle)["warm_pool_target"]["adaptive"], 0);
+    assert!(
+        health::metrics(&idle).contains("runner_fleet_warm_pool_target{profile=\"adaptive\"} 0")
+    );
 }

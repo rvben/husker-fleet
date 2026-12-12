@@ -68,7 +68,7 @@ async fn dispatch(
     }
     if path == "/v1/health" && method == Method::GET {
         return Json(
-            json!({"status": if s.degraded {"degraded"} else {"ok"}, "backend": if s.windows { "hyper_v" } else if s.macos { "apple_vz" } else { "firecracker" }}),
+            json!({"capabilities":{"snapshot":true,"fork":false,"internal":"do-not-echo"},"status": if s.degraded {"degraded"} else {"ok"}, "backend": if s.windows { "hyper_v" } else if s.macos { "apple_vz" } else { "firecracker" }}),
         )
         .into_response();
     }
@@ -1593,4 +1593,76 @@ async fn github_provider_outages_do_not_open_host_circuit_over_real_http() {
         server.abort();
         let _ = server.await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onboard_discovers_platform_and_emits_a_valid_inventory_without_writes() {
+    let (mut cfg, _, remote, server) = fixture().await;
+    remote.lock().unwrap().macos = true;
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |url: &str, extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
+            .current_dir(tmp.path())
+            .env("TEST_WORKER_TOKEN", "fake-credential")
+            .args([
+                "onboard",
+                "--id",
+                "new-mac",
+                "--url",
+                url,
+                "--token-env",
+                "TEST_WORKER_TOKEN",
+                "--slots",
+                "2",
+                "--cpus",
+                "4",
+                "--memory-mib",
+                "6144",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let url = cfg.hosts[0].url.clone();
+    assert!(!run(&format!("{url}/wrong"), &[]).status.success());
+    assert!(remote.lock().unwrap().requests.is_empty());
+    let out = run(&url, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("fake-credential") && !text.contains("do-not-echo"));
+    let data: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(data["host"]["backend"], "apple_vz");
+    assert_eq!(data["host"]["architecture"], "arm64");
+    assert_eq!(data["capabilities"]["snapshot"], true);
+    assert_eq!(data["capabilities"]["fork"], false);
+    assert!(data["capabilities"]["oci_import"].is_null());
+    assert_eq!(data["api"]["sandbox_api"], false);
+    let entry: toml::Value = toml::from_str(data["toml"].as_str().unwrap()).unwrap();
+    cfg.hosts[0].url = "http://127.0.0.1:17777".into();
+    cfg.hosts
+        .push(entry["hosts"][0].clone().try_into().unwrap());
+    cfg.validate().unwrap();
+    assert_eq!(cfg.hosts[1].memory_mib, 6144);
+    assert_eq!(remote.lock().unwrap().requests.len(), 3);
+    assert!(!run(&url, &["--arch", "x64"]).status.success());
+    remote.lock().unwrap().macos = false;
+    assert!(!run(&url, &[]).status.success());
+    assert!(run(&url, &["--arch", "x64"]).status.success());
+    remote.lock().unwrap().legacy_api = true;
+    assert!(!run(&url, &["--arch", "x64"]).status.success());
+    assert!(
+        remote
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .all(|(m, _, _)| *m == Method::GET)
+    );
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    server.abort();
 }

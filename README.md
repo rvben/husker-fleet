@@ -74,11 +74,25 @@ husker-fleet --state "$state" explain LEASE_ID
 configured profile if considered on its own. It does not probe workers, account
 for other queued requests or reserve a slot. The controller checks worker
 inventory before admission. `explain` and the Mission Control lease drawer show
-the last recorded placement attempt. A null placement means no decision was
-recorded. Only the profile's allowed hosts participate. Among eligible hosts,
-Fleet minimizes the largest projected fraction of slots, CPUs or memory in use,
-breaking ties by host ID. Each `projected_load` pair gives the numerator and
-denominator of that fraction.
+the latest placement and up to 32 changes in scheduling decisions. Repeated
+identical checks share one entry. `decisions_truncated` flags older omissions.
+An empty history means Fleet has no recorded attempts for this request.
+The history shows worker exclusions, budget limits, fallback profiles and
+queue precedence when another reservation takes a slot. Image verification
+happens during guest preflight. Older leases may lack that observation.
+
+Real requests precede standby work. Fleet ranks requests by priority, then
+by the owner's active reservations, then arrival order. When several workers
+fit, Fleet tries to preserve capacity for queued requests pinned to one worker.
+It then minimizes the largest projected fraction of slots, CPUs or memory in
+use. Each `projected_load` pair gives that fraction's numerator and denominator.
+
+For equal scores, Fleet compares median time from running through cleanup
+when each tied worker has at least three comparable completed direct jobs or
+clean CI runner exits. It looks at the newest 256 ledger entries and excludes
+runs older than 30 days. A clean runner exit says nothing about workflow
+success. Host ID breaks any remaining tie. Standby and the isolated
+`capacity` estimate use projected load and host ID alone.
 
 Sandbox clients can discover their approved profiles and request an offline
 Linux guest by requirements. For this example, enable the sample sandbox and
@@ -93,6 +107,41 @@ husker-fleet sandbox create --os linux --arch x64 --cpus 1 --memory 1G --wait
 Use `--capability NAME` for tools declared by the image operator. The
 [matching rules](docs/sandbox-api.md#match-a-sandbox) also apply to the MCP
 tools `sandbox_capacity` and `sandbox_create`.
+
+## Add a local worker
+
+Point `onboard` at a trusted worker over HTTPS or a private loopback tunnel.
+Set the worker token in the named environment variable. Choose the CPU,
+memory and slot budgets you want Fleet to use.
+
+```sh
+husker-fleet --config fleet.toml onboard --id linux-extra \
+  --url http://127.0.0.1:27777 --token-env FLEET_EXTRA_TOKEN \
+  --arch x64 --slots 2 --cpus 4 --memory-mib 8192 --json
+```
+
+Fleet reads health, the API schema and VM inventory. It checks the required
+VM lifecycle operations and reports optional daemon and sandbox capabilities.
+Missing daemon flags are null. Supply `--arch` when a Linux daemon omits
+architecture. Apple VZ requires arm64 and Hyper-V requires x64.
+Omit `--json` to print just the proposed `[[hosts]]` block. The command
+does not edit inventory or allocate VMs. Review the block, add it to
+`fleet.toml`, prepare the images and include the worker ID in the appropriate
+profiles' `hosts` lists. Run `husker-fleet --config fleet.toml check` and
+`husker-fleet --config fleet.toml probe` before using the worker.
+
+## Adapt standby capacity
+
+On a sandbox profile, set `warm_pool = 3` and `adaptive_warm_pool = true`
+to keep up to three standby guests. The target follows the largest number
+of admitted client requests arriving in any 60 seconds of the last 15 minutes.
+Claims count at claim time. Unclaimed standby creation never counts as demand.
+The target falls to zero after an idle window. Worker budgets, real demand
+and failure backoff still constrain replenishment. Without the adaptive flag,
+`warm_pool` stays a fixed target.
+
+Compare `warm_pool_target` with `warm_pool` in the health report or use the
+`runner_fleet_warm_pool_target` and `runner_fleet_warm_pool_ready` gauges.
 
 ## Plan local capacity
 

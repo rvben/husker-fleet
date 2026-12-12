@@ -60,6 +60,7 @@ image_marker = "fleet-linux-v1"
 # renew_secs = 300
 # capabilities = ["rust"]  # Only declare features verified in the image.
 # warm_pool = 1        # Keep N pre-booted standby VMs ready (requires lifetime_secs >= 300)
+# adaptive_warm_pool = true  # Use warm_pool as a cap and scale to zero when idle
 # priority = 80        # Scheduling priority 0..=100 (default 50; higher placed first)
 # runner_user = "agent"
 # image_marker = "fleet-sandbox-v1"
