@@ -222,6 +222,7 @@ impl<B: Backend> Controller<B> {
         if admit && leases.iter().any(|l| l.phase == "queued" && !l.cancelled) {
             let mut eligible = config.clone();
             eligible.hosts.clear();
+            let mut excluded = BTreeMap::new();
             for host in &config.hosts {
                 let known: Vec<_> = leases
                     .iter()
@@ -242,6 +243,7 @@ impl<B: Backend> Controller<B> {
                     Ok(_) => None,
                 };
                 if let Some(issue) = issue {
+                    excluded.insert(host.id.clone(), issue);
                     for row in leases
                         .iter()
                         .filter(|l| l.phase == "queued" && l.profile.hosts.contains(&host.id))
@@ -255,7 +257,8 @@ impl<B: Backend> Controller<B> {
                 }
             }
             let admit_now = now + started.elapsed().as_secs() as i64;
-            self.store.admit(&eligible, admit_now)?;
+            self.store
+                .admit_with_exclusions(config, admit_now, &excluded)?;
             self.preempt_warm_for_demand(&eligible, admit_now)?;
         }
         Ok(())
@@ -265,6 +268,7 @@ impl<B: Backend> Controller<B> {
         lease.phase = "queued".into();
         lease.host = None;
         lease.reserved_at = None;
+        lease.placement.clear();
         lease.deadline = None;
         lease.create_uncertain = false;
         lease.issue = Some("worker_memory_pressure".into());
@@ -325,7 +329,8 @@ impl<B: Backend> Controller<B> {
                 .iter()
                 .filter(|l| l.phase == "queued" && !l.cancelled && !l.key.starts_with("warm:"))
             {
-                for h_id in &l.profile.hosts {
+                let choices = std::iter::once(&l.profile).chain(l.alternatives(config));
+                for h_id in choices.flat_map(|p| &p.hosts) {
                     if profile.hosts.contains(h_id)
                         && !self.store.drained(h_id)?
                         && !self.store.host_circuit_open(h_id, now)?
@@ -531,7 +536,8 @@ impl<B: Backend> Controller<B> {
 
         let mut preempted_ids = std::collections::HashSet::new();
         while !remaining.is_empty() {
-            // Match `Store::admit`'s exact priority + live fair-share + FIFO order.
+            // Plan cleanup in saved queue order. Admission rechecks capacity
+            // and applies an alternative profile's priority before reserving.
             remaining.sort_by_key(|&i| {
                 let l = &leases[i];
                 let owner_active = active_by_owner
@@ -543,16 +549,16 @@ impl<B: Backend> Controller<B> {
             let demand = &leases[remaining.remove(0)];
 
             let mut eligible_hosts = Vec::new();
-            for h in &eligible.hosts {
-                if demand.profile.hosts.contains(&h.id)
-                    && demand.profile.compatible_with(h)
-                    && !self.store.drained(&h.id)?
-                    && !self.store.host_circuit_open(&h.id, now)?
-                    && !self
-                        .store
-                        .worker_memory_blocked(h, demand.profile.memory_mib, now)?
-                {
-                    eligible_hosts.push(h);
+            for p in std::iter::once(&demand.profile).chain(demand.alternatives(eligible)) {
+                for h in &eligible.hosts {
+                    if p.hosts.contains(&h.id)
+                        && p.compatible_with(h)
+                        && !self.store.drained(&h.id)?
+                        && !self.store.host_circuit_open(&h.id, now)?
+                        && !self.store.worker_memory_blocked(h, p.memory_mib, now)?
+                    {
+                        eligible_hosts.push((h, p));
+                    }
                 }
             }
             if eligible_hosts.is_empty() {
@@ -560,14 +566,14 @@ impl<B: Backend> Controller<B> {
             }
             // If an eligible host will ALREADY fit `demand` once its in-flight
             // cleanups finish, reserve that projected capacity and do not kill more VMs.
-            if let Some(host) = eligible_hosts.iter().find(|h| {
+            if let Some((host, profile)) = eligible_hosts.iter().find(|(h, profile)| {
                 let u = projected.get(h.id.as_str()).copied().unwrap_or_default();
-                fits(h, u, &demand.profile)
+                fits(h, u, profile)
             }) {
                 projected
                     .entry(host.id.as_str())
                     .or_default()
-                    .add_profile(&demand.profile);
+                    .add_profile(profile);
                 *active_by_owner
                     .entry(Store::queue_owner_key(demand).to_owned())
                     .or_default() += 1;
@@ -578,7 +584,7 @@ impl<B: Backend> Controller<B> {
             // set of idle warm VMs makes `demand` fit cleanly. Try deficit-weighted,
             // memory-first, and CPU-first orderings, pruning any redundant victims.
             let mut best_plan: Option<(&crate::config::Host, Vec<&Lease>, Usage)> = None;
-            for host in &eligible_hosts {
+            for (host, profile) in eligible_hosts {
                 let u_base = projected.get(host.id.as_str()).copied().unwrap_or_default();
                 let base_candidates: Vec<&Lease> = leases
                     .iter()
@@ -596,11 +602,11 @@ impl<B: Backend> Controller<B> {
                     continue;
                 }
                 let need_slots = (u_base.slots + 1).saturating_sub(host.slots as usize);
-                let need_cpus = (u_base.cpus + u64::from(demand.profile.cpus))
-                    .saturating_sub(u64::from(host.cpus));
-                let need_mem = (u_base.mem + u64::from(demand.profile.memory_mib))
+                let need_cpus =
+                    (u_base.cpus + u64::from(profile.cpus)).saturating_sub(u64::from(host.cpus));
+                let need_mem = (u_base.mem + u64::from(profile.memory_mib))
                     .saturating_sub(u64::from(host.memory_mib));
-                let need_macos = if demand.profile.os == crate::config::GuestOs::Macos {
+                let need_macos = if profile.os == crate::config::GuestOs::Macos {
                     (u_base.macos + 1).saturating_sub(2)
                 } else {
                     0
@@ -661,13 +667,13 @@ impl<B: Backend> Controller<B> {
                     for cand in candidates {
                         chosen.push(cand);
                         u.sub_profile(&cand.profile);
-                        if fits(host, u, &demand.profile) {
+                        if fits(host, u, profile) {
                             // Prune any redundant victim whose resources aren't actually needed.
                             let mut idx = 0;
                             while idx < chosen.len() {
                                 let mut trial = u;
                                 trial.add_profile(&chosen[idx].profile);
-                                if fits(host, trial, &demand.profile) {
+                                if fits(host, trial, profile) {
                                     chosen.remove(idx);
                                     u = trial;
                                 } else {
@@ -678,6 +684,7 @@ impl<B: Backend> Controller<B> {
                                 .as_ref()
                                 .is_none_or(|(_, prev, _)| chosen.len() < prev.len());
                             if replace {
+                                u.add_profile(profile);
                                 best_plan = Some((host, chosen, u));
                             }
                             break;
@@ -686,7 +693,7 @@ impl<B: Backend> Controller<B> {
                 }
             }
 
-            if let Some((host, victims, mut u_after)) = best_plan {
+            if let Some((host, victims, u_after)) = best_plan {
                 let mut all_cancelled = true;
                 for victim in &victims {
                     if self.store.cancel_unclaimed_warm(&victim.id)? {
@@ -696,7 +703,6 @@ impl<B: Backend> Controller<B> {
                     }
                 }
                 if all_cancelled {
-                    u_after.add_profile(&demand.profile);
                     projected.insert(host.id.as_str(), u_after);
                     *active_by_owner
                         .entry(Store::queue_owner_key(demand).to_owned())

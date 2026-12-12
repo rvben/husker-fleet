@@ -272,7 +272,8 @@ fn guest_path(path: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
-    profile: String,
+    profile: Option<String>,
+    requirements: Option<crate::store::placement::Requirements>,
     key: String,
 }
 
@@ -288,20 +289,28 @@ async fn create(
         if !identifier(&request.key) || request.key.len() > 64 {
             return Err(INVALID);
         }
-        let profile = config
-            .profiles
-            .iter()
-            .find(|p| p.sandbox && p.id == request.profile && client.profiles.contains(&p.id))
-            .ok_or(Failure(StatusCode::FORBIDDEN, "profile_not_allowed"))?;
-        let lease = store
-            .sandbox(profile, client, &request.key)
-            .map_err(|error| match error.downcast_ref::<SandboxRefusal>() {
-                Some(SandboxRefusal::Quota) => {
-                    Failure(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
-                }
-                Some(SandboxRefusal::KeyConflict) => Failure(StatusCode::CONFLICT, "key_conflict"),
-                None => UNAVAILABLE,
-            })?;
+        let lease = match (request.profile, request.requirements) {
+            (Some(id), None) => {
+                let profile = config
+                    .profiles
+                    .iter()
+                    .find(|p| p.sandbox && p.id == id && client.profiles.contains(&p.id))
+                    .ok_or(Failure(StatusCode::FORBIDDEN, "profile_not_allowed"))?;
+                store.sandbox(profile, client, &request.key)
+            }
+            (None, Some(req)) if req.valid() => {
+                store.sandbox_matching(config, client, &request.key, req)
+            }
+            _ => return Err(INVALID),
+        }
+        .map_err(|error| match error.downcast_ref::<SandboxRefusal>() {
+            Some(SandboxRefusal::NoMatch) => {
+                Failure(StatusCode::UNPROCESSABLE_ENTITY, "no_matching_profile")
+            }
+            Some(SandboxRefusal::Quota) => Failure(StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+            Some(SandboxRefusal::KeyConflict) => Failure(StatusCode::CONFLICT, "key_conflict"),
+            None => UNAVAILABLE,
+        })?;
         record(
             &audit,
             &lease,
@@ -314,6 +323,19 @@ async fn create(
     .await?;
     notify::wake(&state_dir);
     Ok((StatusCode::CREATED, Json(sandbox)).into_response())
+}
+
+async fn capacity(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Failure> {
+    ledger(service, headers, |config, client, store| {
+        store
+            .capacity(config, Some(client), now())
+            .map(Json)
+            .map_err(|_| UNAVAILABLE)
+    })
+    .await
 }
 
 async fn list(
@@ -895,6 +917,7 @@ pub fn router_with_shutdown(
     let blind = hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
         .map_err(|_| anyhow::anyhow!("system randomness unavailable"))?;
     Ok(Router::new()
+        .route("/v1/capacity", get(capacity))
         .route("/v1/sandboxes", post(create).get(list))
         .route("/v1/sandboxes/{id}", get(show).delete(release))
         .route("/v1/sandboxes/{id}/events", get(events))

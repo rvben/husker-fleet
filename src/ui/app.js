@@ -412,10 +412,20 @@
     $("#metrics-pre").innerHTML = formatMetricsHtml(filtered);
   }
 
+  function placementSummary(lease) {
+    if (!lease.placement) return "No recorded decision";
+    return Object.entries(lease.placement).map(([id, candidate]) => {
+      const load = candidate.projected_load;
+      const score = load ? ` (${Math.round(100 * load[0] / load[1])}% projected)` : "";
+      return `${id}: ${candidate.reason.replaceAll("_", " ")}${score}`;
+    }).join(" · ");
+  }
+
   function drawerFields(lease) {
     return [
       ["phase", "Phase", lease.phase],
       ["host", "Host", lease.host ? `${lease.host.id} (${lease.host.backend})` : "unplaced"],
+      ["placement", "Placement", placementSummary(lease)],
       ["key", "Key", lease.key],
       ["client", "Client", lease.client || "-"],
       ["resources", "Resources", `${lease.profile.cpus} vCPU · ${lease.profile.memory_mib} MiB`],

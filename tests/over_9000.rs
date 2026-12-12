@@ -5623,3 +5623,226 @@ async fn slow_cancel_reaches_delete_and_drain_signal_preserves_output() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn capability_selection_prefers_warm_then_available_and_preserves_a_claim_on_retry() {
+    let small = sandbox_profile("small", vec!["h1"], 0, 50);
+    let mut large = sandbox_profile("large", vec!["h2"], 1, 50);
+    large.memory_mib = 2048;
+    let config = two_host_config(vec![small, large]);
+    let client = ApiClient {
+        id: "agents".into(),
+        token_env: "API_TOKEN".into(),
+        profiles: vec!["small".into(), "large".into()],
+        max_sandboxes: 4,
+    };
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    for tick in 0..3 {
+        ctrl.tick(&config, now + tick).await.unwrap();
+    }
+    let standby = ctrl.store.all().unwrap().pop().unwrap();
+    let req = husker_fleet::store::placement::Requirements {
+        cpus: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        ctrl.store
+            .capacity(&config, Some(&client), now + 3)
+            .unwrap()[1]["availability"],
+        "warm"
+    );
+    let first = ctrl
+        .store
+        .sandbox_matching(&config, &client, "one", req.clone())
+        .unwrap();
+    assert_eq!(first.id, standby.id);
+    ctrl.store.save(&standby).unwrap();
+    assert_eq!(
+        ctrl.store
+            .sandbox_matching(&config, &client, "one", req.clone())
+            .unwrap()
+            .id,
+        first.id
+    );
+    assert_eq!(
+        ctrl.store
+            .sandbox_matching(&config, &client, "two", req.clone())
+            .unwrap()
+            .profile
+            .id,
+        "small"
+    );
+    ctrl.store.drain("h1", true).unwrap();
+    assert_eq!(
+        ctrl.store
+            .sandbox_matching(&config, &client, "three", req)
+            .unwrap()
+            .profile
+            .id,
+        "large"
+    );
+}
+
+#[tokio::test]
+async fn capability_admission_rechecks_approved_profiles_when_first_choice_is_blocked() {
+    for excluded in [true, false] {
+        let small = sandbox_profile("small", vec!["h1"], 0, 50);
+        let mut large = sandbox_profile("large", vec!["h2"], 0, 50);
+        large.memory_mib = 2048;
+        let denied = sandbox_profile("denied", vec!["h2"], 0, 50);
+        let mut online = sandbox_profile("online", vec!["h2"], 0, 50);
+        online.egress_https = Some(vec!["example.com".into()]);
+        let mut cfg = two_host_config(vec![small, large, denied, online]);
+        let client = ApiClient {
+            id: "agents".into(),
+            token_env: "API_TOKEN".into(),
+            profiles: vec!["small".into(), "large".into(), "online".into()],
+            max_sandboxes: 4,
+        };
+        cfg.api_clients.push(client.clone());
+        cfg.validate().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut ctrl = Controller {
+            store: Store::memory().unwrap(),
+            backend: FakeBackend::default(),
+        };
+        if excluded {
+            ctrl.backend.vms.lock().unwrap().push((
+                "h1".into(),
+                Vm {
+                    id: "foreign".into(),
+                    name: "untracked".into(),
+                    owner: Some("runner-fleet/other/job".into()),
+                    state: None,
+                    public_egress_deny: None,
+                    expires_at: None,
+                },
+            ));
+        } else {
+            ctrl.store.drain("h1", true).unwrap();
+            let busy = ctrl
+                .store
+                .sandbox(&cfg.profiles[1], &client, "busy")
+                .unwrap();
+            let busy2 = ctrl
+                .store
+                .sandbox(&cfg.profiles[1], &client, "busy2")
+                .unwrap();
+            ctrl.store.admit(&cfg, now).unwrap();
+            assert!(ctrl.store.lease(&busy.id).unwrap().unwrap().host.is_some());
+            assert!(ctrl.store.lease(&busy2.id).unwrap().unwrap().host.is_some());
+        }
+        let req = husker_fleet::store::placement::Requirements {
+            cpus: Some(1),
+            ..Default::default()
+        };
+        let lease = ctrl
+            .store
+            .sandbox_matching(&cfg, &client, "auto", req.clone())
+            .unwrap();
+        assert_eq!(lease.profile.id, "small");
+        if !excluded {
+            let mut freed = ctrl.store.all().unwrap().remove(0);
+            freed.phase = "finished".into();
+            ctrl.store.save(&freed).unwrap();
+        }
+        ctrl.tick(&cfg, now + 1).await.unwrap();
+        let current = ctrl
+            .store
+            .sandbox_matching(&cfg, &client, "auto", req)
+            .unwrap();
+        assert_eq!(current.id, lease.id);
+        assert_eq!(
+            current.phase, "reserved",
+            "inventory exclusion = {excluded}"
+        );
+        assert_eq!(current.profile.id, "large");
+        assert_eq!(current.host.unwrap().id, "h2");
+    }
+}
+
+fn overflow_config() -> Config {
+    let a = sandbox_profile("small", vec!["h1"], 0, 90);
+    let mut b = sandbox_profile("large", vec!["h2"], 0, 10);
+    b.memory_mib = 2048;
+    let c = sandbox_profile("other", vec!["h2"], 0, 50);
+    let mut cfg = two_host_config(vec![a, b, c]);
+    cfg.hosts[1].slots = 1;
+    cfg.api_clients.push(ApiClient {
+        id: "agent".into(),
+        token_env: "API_TOKEN".into(),
+        profiles: vec!["small".into(), "large".into(), "other".into()],
+        max_sandboxes: 4,
+    });
+    cfg
+}
+
+#[test]
+fn losing_a_fallback_slot_keeps_the_original_queue_priority() {
+    let mut cfg = overflow_config();
+    cfg.api_clients[0].profiles.pop();
+    let mut store = Store::memory().unwrap();
+    let req = husker_fleet::store::placement::Requirements {
+        cpus: Some(1),
+        ..Default::default()
+    };
+    let first = store
+        .sandbox_matching(&cfg, &cfg.api_clients[0], "job", req)
+        .unwrap();
+    assert_eq!(first.profile.id, "small");
+    store.drain("h1", true).unwrap();
+    let competitor = ApiClient {
+        id: "competitor".into(),
+        token_env: "OTHER".into(),
+        profiles: vec!["other".into()],
+        max_sandboxes: 1,
+    };
+    let second = store
+        .sandbox(&cfg.profiles[2], &competitor, "fixed")
+        .unwrap();
+    store.admit(&cfg, chrono::Utc::now().timestamp()).unwrap();
+    assert_eq!(store.lease(&second.id).unwrap().unwrap().phase, "reserved");
+    let queued = store.lease(&first.id).unwrap().unwrap();
+    assert_eq!(queued.phase, "queued");
+    assert_eq!(queued.profile.priority, 90);
+    assert_eq!(queued.placement["h1"].reason, "drained");
+}
+
+#[tokio::test]
+async fn idle_standby_on_an_alternative_host_yields_to_queued_requirements() {
+    let mut cfg = overflow_config();
+    cfg.api_clients[0].profiles.pop();
+    cfg.profiles[2].warm_pool = 1;
+    cfg.validate().unwrap();
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    for step in 0..3 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    let standby = ctrl.store.all().unwrap().pop().unwrap();
+    assert!(standby.usable(now + 3));
+    let req = husker_fleet::store::placement::Requirements {
+        cpus: Some(1),
+        ..Default::default()
+    };
+    let first = ctrl
+        .store
+        .sandbox_matching(&cfg, &cfg.api_clients[0], "job", req)
+        .unwrap();
+    ctrl.store.drain("h1", true).unwrap();
+    ctrl.tick(&cfg, now + 3).await.unwrap();
+    assert!(ctrl.store.lease(&standby.id).unwrap().unwrap().cancelled);
+    for step in 4..8 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    let lease = ctrl.store.lease(&first.id).unwrap().unwrap();
+    assert_eq!(lease.profile.id, "large");
+    assert_eq!(lease.host.unwrap().id, "h2");
+}

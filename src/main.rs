@@ -58,6 +58,10 @@ enum Command {
     },
     /// Read a direct job's exit code and retained stdout/stderr events as JSON.
     JobResult { id: String },
+    /// Show local worker budgets and estimated profile placement as JSON.
+    Capacity,
+    /// Explain the last placement attempt for a lease as JSON.
+    Explain { id: String },
     /// Print the durable queue and lifecycle observations as JSON.
     Status,
     /// Report discovery observations and outstanding cleanup issues.
@@ -634,6 +638,8 @@ async fn main() -> Result<()> {
         cli.command,
         Command::Health { .. }
             | Command::Metrics
+            | Command::Capacity
+            | Command::Explain { .. }
             | Command::Status
             | Command::Backup { .. }
             | Command::JobResult { .. }
@@ -655,6 +661,26 @@ async fn main() -> Result<()> {
         | Command::Api { .. }
         | Command::Sandbox { .. }
         | Command::Webhook { .. } => unreachable!(),
+        Command::Capacity => {
+            let config = load(&cli.config)?;
+            let report = store.capacity(&config, None, chrono::Utc::now().timestamp())?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Explain { id } => {
+            let lease = store.lease(&id)?.context("unknown lease")?;
+            let report = serde_json::json!({
+                "id": lease.id,
+                "profile": lease.profile.id,
+                "phase": lease.phase,
+                "requirements": lease.requirements,
+                "host": lease.host.map(|h| h.id),
+                "placement": (!lease.placement.is_empty()).then_some(lease.placement),
+                "issue": lease.issue,
+                "claimed_at": lease.claimed_at,
+                "reserved_at": lease.reserved_at
+            });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::Status => {
             let leases = store.all()?;
             if cli.json || !display::stdout_is_tty() {

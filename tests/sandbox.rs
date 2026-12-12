@@ -2360,3 +2360,171 @@ async fn exec_says_when_the_host_kept_less_output_than_the_command_wrote() {
     assert_eq!((code, out.as_slice()), (0, b"hello".as_slice()));
     assert_eq!(err, "hello{\"warning\":\"output_truncated\"}\n");
 }
+
+#[tokio::test]
+async fn capability_discovery_is_scoped_and_create_enforces_requirements() {
+    let f = fixture().await;
+    let path = "/v1/capacity";
+    assert_eq!(
+        f.call(None, Method::GET, path, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, data) = f.call(Some(OTHER), Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data.as_array().unwrap().len(), 1);
+    assert_eq!(data[0]["profile"], "agent-box");
+    assert_eq!(data[0]["availability"], "fits");
+    assert!(!data.to_string().contains("linux-pilot"));
+    assert!(!data.to_string().contains("rootfs"));
+    let post = |body| f.call(Some(OTHER), Method::POST, "/v1/sandboxes", Some(body));
+    for requirements in [json!({}), json!({"cpus":0}), json!({"bogus":true})] {
+        assert_eq!(
+            post(json!({"requirements":requirements,"key":"test"}))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for requirements in [
+        json!({"cpus":2}),
+        json!({"architecture":"arm64"}),
+        json!({"capabilities":["docker"]}),
+    ] {
+        assert_eq!(
+            post(json!({"requirements":requirements,"key":"test"}))
+                .await
+                .1["error"],
+            "no_matching_profile"
+        );
+    }
+    let body =
+        json!({"requirements":{"cpus":1,"memory_mib":512,"architecture":"x64"},"key":"test"});
+    let (status, first) = post(body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(first["profile"], "agent-box");
+    f.controller.store.drain("linux-pilot", true).unwrap();
+    assert_eq!(post(body).await.1["id"], first["id"]);
+    assert_eq!(
+        post(json!({"requirements":{"cpus":1},"key":"test"}))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(json!({"requirements":{"cpus":1},"key":"another"}))
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        f.call(Some(OTHER), Method::GET, path, None).await.1[0]["availability"],
+        "queued"
+    );
+}
+
+#[tokio::test]
+async fn requirements_choose_approved_offline_images_through_cli_and_mcp() {
+    let mut f = fixture().await;
+    for p in &mut f.cfg.profiles {
+        if p.sandbox && p.id != "agent-box" {
+            p.capabilities = vec!["docker".into(), "rust".into()];
+            if p.id == "agent-box-brief" {
+                p.memory_mib = 1024;
+            } else if p.id == "agent-box-renewed" {
+                p.memory_mib = 2048;
+            }
+        }
+    }
+    f.cfg.validate().unwrap();
+    std::fs::write(&f.config, toml::to_string(&f.cfg).unwrap()).unwrap();
+    let (code, out, _) = sandbox(&f.api, AGENTS, &["capacity"]).await;
+    assert_eq!(code, 0);
+    let profiles: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(profiles.as_array().unwrap().len(), 5);
+    assert!(
+        profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["network"] == "public")
+    );
+    let args = [
+        "create",
+        "--os",
+        "linux",
+        "--arch",
+        "x64",
+        "--cpus",
+        "1",
+        "--capability",
+        "rust",
+        "--capability",
+        "docker",
+        "--key",
+        "cli",
+    ];
+    let (code, out, err) = sandbox(&f.api, AGENTS, &args).await;
+    assert_eq!(code, 0, "{err}");
+    let created: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(created["profile"], "agent-box-brief");
+    let (code, _, err) = sandbox(&f.api, OTHER, &args).await;
+    assert_eq!(code, 125);
+    assert!(err.contains("no_matching_profile"));
+    let (code, out, err) = sandbox(
+        &f.api,
+        AGENTS,
+        &["create", "--memory", "2G", "--key", "large"],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap()["profile"],
+        "agent-box-renewed"
+    );
+    for invalid in [
+        vec!["create"],
+        vec!["create", "agent-box", "--cpus", "1"],
+        vec!["create", "--memory", "4294967295G"],
+    ] {
+        assert!(Line::try_parse_from(["sandbox"].into_iter().chain(invalid)).is_err());
+    }
+    let client = client::Client::new(&f.api, AGENTS.to_owned()).unwrap();
+    for (name, arguments) in [
+        ("sandbox_capacity", json!({})),
+        (
+            "sandbox_create",
+            json!({"requirements":{"os":"linux","architecture":"x64","cpus":1,"capabilities":["docker","rust"]},"key":"cli","wait":false}),
+        ),
+    ] {
+        let result=husker_fleet::mcp::handle_request(&client,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await.unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        let data: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        if name == "sandbox_capacity" {
+            assert_eq!(data, profiles);
+        } else {
+            assert_eq!(data["id"], created["id"]);
+        }
+    }
+}
+
+#[test]
+fn capability_declarations_are_unique_bounded_and_sandbox_only() {
+    let mut cfg = inventory("http://127.0.0.1:17777");
+    cfg.profiles[0].capabilities = vec!["docker".into()];
+    assert!(cfg.validate().is_err());
+    cfg.profiles[0].capabilities.clear();
+    for invalid in [
+        vec!["rust".to_owned(), "rust".to_owned()],
+        vec!["".into()],
+        (0..33).map(|n| format!("feature-{n}")).collect(),
+    ] {
+        cfg.profiles[1].capabilities = invalid;
+        assert!(cfg.validate().is_err());
+    }
+    cfg.profiles[1].capabilities = vec!["rust".into()];
+    cfg.validate().unwrap();
+    let mut drifted = cfg.profiles[1].clone();
+    drifted.capabilities.clear();
+    assert!(!cfg.profiles[1].guest_spec_matches(&drifted));
+}

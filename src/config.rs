@@ -99,7 +99,9 @@ impl HostBackend {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Architecture {
     #[default]
@@ -107,7 +109,9 @@ pub enum Architecture {
     Arm64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum GuestOs {
     #[default]
@@ -125,6 +129,9 @@ pub struct Profile {
     /// A guest that stays up for its lifetime and takes commands and files through the API.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sandbox: bool,
+    /// Operator-declared tools or features available in this sandbox image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     /// A sandbox ends unless its client renews it within this many seconds,
     /// so a client that is gone does not hold a guest for the whole lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +248,12 @@ pub fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+pub(crate) fn valid_capabilities(names: &[String]) -> bool {
+    names.len() <= 32
+        && names.iter().all(|n| identifier(n))
+        && names.iter().collect::<HashSet<_>>().len() == names.len()
+}
+
 fn is_linux_arm64_label(label: &str) -> bool {
     label == "fleet-linux-arm64"
         || label
@@ -279,6 +292,7 @@ impl Profile {
             && self.lifetime_secs == other.lifetime_secs
             && self.runner_user == other.runner_user
             && self.image_marker == other.image_marker
+            && self.capabilities == other.capabilities
             && self.egress_https == other.egress_https
             && self.public_egress_deny == other.public_egress_deny
     }
@@ -450,6 +464,10 @@ impl Config {
                 "invalid or duplicate profile ID"
             );
             ensure!(p.priority <= 100, "profile priority must be 0..=100");
+            ensure!(
+                p.capabilities.is_empty() || (p.sandbox && valid_capabilities(&p.capabilities)),
+                "capabilities require a sandbox and at most 32 unique identifiers"
+            );
             if p.warm_pool > 0 {
                 ensure!(
                     p.sandbox && p.warm_pool <= 64 && p.lifetime_secs >= 300,

@@ -175,3 +175,34 @@ fn public_egress_configuration_rejects_empty_unsafe_or_incompatible_requests() {
             .contains("incompatible profile host")
     );
 }
+
+#[test]
+fn placement_records_drain_pressure_and_projected_load_at_decision_time() {
+    let c = config();
+    let mut store = Store::memory().unwrap();
+    store.drain("b", true).unwrap();
+    let mut p = c.profiles[0].clone();
+    p.memory_mib = 8192;
+    let first = store.enqueue(&p, "one").unwrap();
+    let second = store.enqueue(&p, "two").unwrap();
+    store.admit(&c, NOW).unwrap();
+    let decision = |store: &Store, id: &str| {
+        let row = store.lease(id).unwrap().unwrap();
+        serde_json::to_value(row).unwrap()["placement"].clone()
+    };
+    let original = decision(&store, &first.id);
+    assert_eq!(original["a"]["reason"], "selected");
+    assert_eq!(
+        original["a"]["projected_load"],
+        serde_json::json!([8192, 12288])
+    );
+    assert_eq!(
+        decision(&store, &second.id)["a"]["reason"],
+        "insufficient_memory"
+    );
+    assert_eq!(decision(&store, &second.id)["b"]["reason"], "drained");
+    store.drain("b", false).unwrap();
+    store.admit(&c, NOW + 1).unwrap();
+    assert_eq!(decision(&store, &second.id)["b"]["reason"], "selected");
+    assert_eq!(decision(&store, &first.id), original);
+}

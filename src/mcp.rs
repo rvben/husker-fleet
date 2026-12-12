@@ -30,12 +30,25 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "profile": { "type": "string", "description": "Sandbox profile name configured on the fleet" },
+                    "requirements": {"type":"object","description":"Match an approved offline sandbox","minProperties":1,"additionalProperties":false,
+                        "properties":{
+                            "os":{"type":"string","enum":["linux"]},
+                            "architecture":{"type":"string","enum":["x64","arm64"]},
+                            "cpus":{"type":"integer","minimum":1},
+                            "memory_mib":{"type":"integer","minimum":1},
+                            "capabilities":{"type":"array","items":{"type":"string"},"uniqueItems":true,"maxItems":32}
+                        }},
                     "key": { "type": "string", "description": "Optional idempotency key (alphanumeric, dash, underscore)" },
                     "wait": { "type": "boolean", "default": true, "description": "Wait until the sandbox is ready" },
                     "wait_secs": { "type": "integer", "default": 120, "description": "Timeout in seconds while waiting" }
                 },
-                "required": ["profile"]
+                "oneOf":[{"required":["profile"]},{"required":["requirements"]}]
             }
+        },
+        {
+            "name":"sandbox_capacity",
+            "description":"Inspect approved sandbox profiles, capabilities and estimated availability.",
+            "inputSchema":{"type":"object","properties":{}}
         },
         {
             "name": "sandbox_list",
@@ -288,8 +301,15 @@ async fn dispatch_tool_cancellable(
         if *cancel_rx.borrow() {
             return None;
         }
-        let Some(profile) = args.get("profile").and_then(Value::as_str) else {
-            return Some(fail("missing_profile"));
+        let (profile, requirements) = match (args.get("profile"), args.get("requirements")) {
+            (Some(Value::String(p)), None) => (Some(p.as_str()), None),
+            (None, Some(req)) => {
+                match serde_json::from_value::<crate::store::placement::Requirements>(req.clone()) {
+                    Ok(req) if req.valid() => (None, Some(req)),
+                    _ => return Some(fail("invalid_request")),
+                }
+            }
+            _ => return Some(fail("invalid_request")),
         };
         let key = match args.get("key") {
             None | Some(Value::Null) => None,
@@ -320,7 +340,7 @@ async fn dispatch_tool_cancellable(
             }
         };
 
-        let create_fut = client.create_sandbox(profile, key, None);
+        let create_fut = client.create_target(profile, requirements, key, None);
         tokio::pin!(create_fut);
         let (sandbox, code) = tokio::select! {
             res = &mut create_fut => match res {
@@ -482,6 +502,10 @@ async fn dispatch_tool(client: &Client, name: &str, args: &Value) -> (Value, boo
     };
 
     match name {
+        "sandbox_capacity" => match client.capacity().await {
+            Ok(v) => (v, false),
+            Err(f) => map_err(f),
+        },
         "sandbox_list" => match client.list_sandboxes().await {
             Ok(v) => (v, false),
             Err(f) => map_err(f),

@@ -118,7 +118,8 @@ JSON. A client sees only its own sandboxes; another client's ID answers
 
 | Request | Effect |
 | --- | --- |
-| `POST /v1/sandboxes` `{"profile", "key"}` | Queue a sandbox. Repeating a key returns the same sandbox. |
+| `GET /v1/capacity` | List this client's approved sandbox profiles and their estimated availability. |
+| `POST /v1/sandboxes` | Supply a key and either a profile name or requirements. Repeating a key with the same request returns the same lease. |
 | `GET /v1/sandboxes` | The client's queued and live sandboxes. |
 | `GET /v1/sandboxes/{id}` | One sandbox, see below. |
 | `GET /v1/sandboxes/{id}/events` | Server-Sent Events (`text/event-stream`) pushing sandbox state transitions until `ready`, `ending`, or `ended`. |
@@ -130,6 +131,49 @@ JSON. A client sees only its own sandboxes; another client's ID answers
 | `POST /v1/sandboxes/{id}/exec/{exec}/cancel` | Cancel the command. |
 | `POST /v1/sandboxes/{id}/files/write` `{"path", "data", "mode"?, "append"?}` | Write base64 `data`. The file is then owned by `runner_user`. |
 | `POST /v1/sandboxes/{id}/files/read` `{"path", "offset"?, "len"?}` | Read base64 `data`, with `size` and `total_size`. |
+
+### Match a sandbox
+
+`husker-fleet sandbox capacity` lists profile IDs, OS, architecture, CPU and
+memory allocations, capabilities, network mode, lifetime and renewal window.
+Availability is a ledger estimate. `warm` means a standby is ready to claim,
+`fits` means the profile fits a worker's current reservation budget and
+`queued` means no worker currently fits. Each profile is evaluated independently.
+The API omits host IDs, paths and other clients' profiles. Client quotas,
+concurrent requests and the controller's live inventory checks can affect the
+result.
+
+Send `{"profile":"agent-box","key":"build-1"}` to choose a specific profile,
+including one with network access. To match an offline profile, send a request
+like this to `POST /v1/sandboxes`.
+
+```json
+{
+  "key": "build-2",
+  "requirements": {
+    "os": "linux",
+    "architecture": "x64",
+    "cpus": 1,
+    "memory_mib": 1024,
+    "capabilities": ["rust"]
+  }
+}
+```
+
+Supply at least one requirement. OS and architecture are exact, CPUs and memory
+are positive minimums, and every requested capability must be present. The CLI
+accepts `--arch x64` or `--arch arm64`, `--memory 1024` or `--memory 1G`, and
+repeatable `--capability` flags. Operators declare features such as
+`capabilities = ["rust"]` on a sandbox profile after verifying the image.
+These declarations do not install software or grant permissions.
+
+Fleet prefers a claimable standby, then a profile that fits, then a queued
+profile. Ties favor less memory, fewer CPUs and finally the first profile ID in
+lexical order. While queued, the same lease can switch to another approved
+offline profile matching all requirements if its initial choice cannot run.
+Read the profile on the ready lease for the actual selection. A named profile
+stays fixed. Reusing the key with different requirements or switching request
+modes returns `key_conflict`. Order within the capability list does not matter.
 
 ### A sandbox
 
@@ -200,10 +244,11 @@ It never includes a host response.
 | 403 | `profile_not_allowed` | The profile does not exist or is not this client's. |
 | 403 | `path_not_allowed` | The host's file policy refuses this path. |
 | 404 | `not_found` | No such sandbox or command for this client. |
-| 409 | `key_conflict` | The key already names a sandbox of another profile. |
+| 409 | `key_conflict` | The key already names a different sandbox request. |
 | 409 | `sandbox_not_ready` | The sandbox is not in state `ready`. |
 | 409 | `conflict` | The host saw this command key with a different command. |
 | 413 | `too_large` | The host's size policy refuses this transfer. |
+| 422 | `no_matching_profile` | No approved offline profile satisfies all requirements. |
 | 422 | `guest_refused` | The guest could not do it: no such file, a directory, a symlink in the path, a missing parent directory. Host and guest are healthy. |
 | 429 | `quota_exceeded` | The client already holds `max_sandboxes`. |
 | 502 | `host_unavailable` | The host or the guest could not be reached or gave no usable answer. |

@@ -60,6 +60,40 @@ kill "$controller_pid"
 
 A successful run reports `exit_code: 0`. The output events carry base64-encoded bytes. For `/bin/uname -s`, the guest writes `Linux` followed by a newline. A job that expired before the worker returned a result can have only a lease outcome in `status`.
 
+## Discover local capacity and explain placement
+
+Operators can inspect the inventory and the ledger without worker credentials.
+These commands use the same state directory as the controller.
+
+```sh
+husker-fleet --config fleet.toml --state "$state" capacity --json
+husker-fleet --state "$state" explain LEASE_ID
+```
+
+`capacity` reports worker budgets, usage and the estimated placement of each
+configured profile if considered on its own. It does not probe workers, account
+for other queued requests or reserve a slot. The controller checks worker
+inventory before admission. `explain` and the Mission Control lease drawer show
+the last recorded placement attempt. A null placement means no decision was
+recorded. Only the profile's allowed hosts participate. Among eligible hosts,
+Fleet minimizes the largest projected fraction of slots, CPUs or memory in use,
+breaking ties by host ID. Each `projected_load` pair gives the numerator and
+denominator of that fraction.
+
+Sandbox clients can discover their approved profiles and request an offline
+Linux guest by requirements. For this example, enable the sample sandbox and
+API client in `fleet.example.toml`, leave `egress_https` commented out and set
+the API credentials. With the API and controller running, use
+
+```sh
+husker-fleet sandbox capacity
+husker-fleet sandbox create --os linux --arch x64 --cpus 1 --memory 1G --wait
+```
+
+Use `--capability NAME` for tools declared by the image operator. The
+[matching rules](docs/sandbox-api.md#match-a-sandbox) also apply to the MCP
+tools `sandbox_capacity` and `sandbox_create`.
+
 ## Sandboxes and CI
 
 - **Linux sandboxes.** Configure a sandbox profile and an API client with a token, profile allowlist and lease quota. Run `husker-fleet api` and the live controller against the same inventory and ledger (or run `husker-fleet up --live` to launch controller, Sandbox API, Mission Control UI and `/metrics` together). Clients use `husker-fleet sandbox create`, `exec`, `cp` (files or directories with `--recursive`), `run` (one-liner create/sync/exec/pull/rm), `shell` and `rm`. Run `husker-fleet sandbox schema` for machine-readable commands and exit codes. Set `warm_pool = N` on a sandbox profile to keep pre-booted, preflight-verified standby VMs ready for sub-100ms leasing, and `priority = 0..100` to prioritize interactive workloads over batch CI. The API listens on loopback, so publish it through an HTTPS reverse proxy. The guest VM is the isolation boundary. [Sandbox API reference](docs/sandbox-api.md) · [Example inventory](fleet.example.toml)

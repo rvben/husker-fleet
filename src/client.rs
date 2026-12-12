@@ -1,6 +1,7 @@
 //! The `sandbox` commands: a client of the Husker Fleet API that leases a sandbox,
 //! runs commands in it with their output as it is produced, and copies files.
 
+use crate::store::placement::Requirements;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Subcommand;
 use reqwest::Method;
@@ -31,7 +32,14 @@ const MAX_MISSES: u32 = 5;
 pub enum Action {
     /// Lease a sandbox and print it. Repeating a key returns the same sandbox.
     Create {
-        profile: String,
+        /// Approved profile, or omit to match an offline sandbox by requirements.
+        #[arg(
+            conflicts_with = "Requirements",
+            required_unless_present = "Requirements"
+        )]
+        profile: Option<String>,
+        #[command(flatten)]
+        requirements: Requirements,
         /// Identifies this sandbox among the client's own; generated when omitted.
         #[arg(long)]
         key: Option<String>,
@@ -42,6 +50,8 @@ pub enum Action {
         #[arg(long, default_value_t = 120)]
         wait_secs: u64,
     },
+    /// Discover approved sandboxes and their estimated availability.
+    Capacity,
     /// List the client's queued and live sandboxes.
     Ls,
     /// Print one sandbox.
@@ -613,7 +623,11 @@ impl Client {
         key: Option<String>,
         wait: Option<Duration>,
     ) -> Result<(Value, i32), Failure> {
-        self.create(profile, key, wait).await
+        self.create_target(Some(profile), None, key, wait).await
+    }
+
+    pub async fn capacity(&self) -> Result<Value, Failure> {
+        self.call(Method::GET, "/v1/capacity", None).await
     }
 
     pub async fn list_sandboxes(&self) -> Result<Value, Failure> {
@@ -826,20 +840,20 @@ impl Client {
         None
     }
 
-    async fn create(
+    pub(crate) async fn create_target(
         &self,
-        profile: &str,
+        profile: Option<&str>,
+        requirements: Option<Requirements>,
         key: Option<String>,
         wait: Option<Duration>,
     ) -> Result<(Value, i32), Failure> {
         let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-        let sandbox = self
-            .call(
-                Method::POST,
-                "/v1/sandboxes",
-                Some(json!({"profile": profile, "key": key})),
-            )
-            .await?;
+        let body = match (profile, requirements) {
+            (Some(profile), None) => json!({"profile":profile,"key":key}),
+            (None, Some(req)) if req.valid() => json!({"requirements":req,"key":key}),
+            _ => return Err(Failure::local("invalid_request")),
+        };
+        let sandbox = self.call(Method::POST, "/v1/sandboxes", Some(body)).await?;
         let Some(wait) = wait else {
             return Ok((sandbox, 0));
         };
@@ -1390,7 +1404,7 @@ impl Client {
         // upload, exec, and pull under the single signal owner so
         // SIGINT/SIGTERM/SIGHUP stops any running command cleanly (even with
         // `--keep`) and releases non-kept sandboxes.
-        let (initial, _) = self.create(&opts.profile, None, None).await?;
+        let (initial, _) = self.create_sandbox(&opts.profile, None, None).await?;
         let id = initial["id"]
             .as_str()
             .ok_or_else(|| Failure::local("unexpected_response"))?
@@ -1681,14 +1695,21 @@ impl Client {
     async fn act(&self, action: Action, sink: &mut OutputSink<'_>) -> Result<i32, Failure> {
         let (printed, code) = match action {
             Action::Schema => (schema(), 0),
+            Action::Capacity => (self.capacity().await?, 0),
             Action::Create {
                 profile,
+                requirements,
                 key,
                 wait,
                 wait_secs,
             } => {
-                self.create(&profile, key, wait.then(|| Duration::from_secs(wait_secs)))
-                    .await?
+                self.create_target(
+                    profile.as_deref(),
+                    profile.is_none().then_some(requirements),
+                    key,
+                    wait.then(|| Duration::from_secs(wait_secs)),
+                )
+                .await?
             }
             Action::Ls => (self.call(Method::GET, "/v1/sandboxes", None).await?, 0),
             Action::Show { id } => (
@@ -2115,7 +2136,12 @@ pub fn schema() -> Value {
                 "description": "Lease a sandbox. Repeating a key returns the same sandbox, so a retry never leases a second one.",
                 "notes": "With --wait, exits 0 once state is ready and 125 with the sandbox printed when it ended first (read failure).",
                 "args": [
-                    {"name": "profile", "type": "string", "required": true, "description": "A sandbox profile this client may lease"},
+                    {"name": "profile", "type": "string", "required": false, "description": "Approved profile. Omit for an offline sandbox matching one or more requirements."},
+                    {"name":"--os","type":"string","required":false,"description":"Guest OS (sandboxes support linux)"},
+                    {"name":"--arch","type":"string","required":false,"description":"x64 or arm64"},
+                    {"name":"--cpus","type":"integer","required":false,"description":"Minimum vCPUs"},
+                    {"name":"--memory","type":"string","required":false,"description":"Minimum MiB or size such as 2G"},
+                    {"name":"--capability","type":"string","required":false,"repeatable":true,"description":"Required image feature"},
                     {"name": "--key", "type": "string", "required": false, "description": "Letters, digits, dash and underscore, at most 64; generated when omitted"},
                     {"name": "--wait", "type": "boolean", "required": false, "description": "Return once the sandbox is ready"},
                     {"name": "--wait-secs", "type": "integer", "required": false, "default": 120, "description": "How long --wait waits before failing with wait_timed_out"},
@@ -2123,6 +2149,12 @@ pub fn schema() -> Value {
                 "output_fields": sandbox,
                 "example": {"args": ["create", "agent-box", "--key", "task-1", "--wait"]},
             },
+            {"name":"capacity","mutating":false,"effects":"read_only","cardinality":"list","description":"Allowed sandbox profiles and ledger availability estimates.","args":[],"output_fields":[
+                {"name":"profile","type":"string"},{"name":"os","type":"string"},{"name":"architecture","type":"string"},
+                {"name":"cpus","type":"integer"},{"name":"memory_mib","type":"integer"},{"name":"capabilities","type":"array"},
+                {"name":"network","type":"string"},{"name":"lifetime_secs","type":"integer"},{"name":"renew_secs","type":"integer"},
+                {"name":"availability","type":"string","description":"warm, fits or queued"}
+            ]},
             {"name": "ls", "mutating": false, "effects": "read_only", "cardinality": "list", "description": "The client's queued and live sandboxes.", "args": [], "output_fields": sandbox},
             {"name": "show", "mutating": false, "effects": "read_only", "cardinality": "single", "description": "One sandbox, also after it ended.", "args": [id], "output_fields": sandbox},
             {"name": "renew", "mutating": true, "effects": "remote_write", "cardinality": "single", "description": "Say the sandbox is still in use. A profile with a renewal window ends a sandbox that is not renewed within it; expires_at shows the deadline. Never extends the profile lifetime.", "args": [id], "output_fields": sandbox},
@@ -2183,6 +2215,7 @@ pub fn schema() -> Value {
         "errors": [
             {"kind": "unauthorized", "exit_code": 125, "retryable": false, "message": "The token is not one of the API's clients", "hint": "Check --token-env"},
             {"kind": "profile_not_allowed", "exit_code": 125, "retryable": false, "message": "Not a sandbox profile this client may lease"},
+            {"kind":"no_matching_profile","exit_code":125,"retryable":false,"message":"No approved offline profile matches the requirements","hint":"Inspect sandbox capacity"},
             {"kind": "quota_exceeded", "exit_code": 125, "retryable": true, "message": "The client holds its maximum of sandboxes", "hint": "rm one, or wait for one to end"},
             {"kind": "key_conflict", "exit_code": 125, "retryable": false, "message": "The key belongs to a sandbox of another profile"},
             {"kind": "not_found", "exit_code": 125, "retryable": false, "message": "No such sandbox of this client, command or file"},

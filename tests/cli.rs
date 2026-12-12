@@ -248,3 +248,41 @@ fn polling_interval_must_allow_enough_time_for_the_profile_lifecycle() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("one quarter"));
 }
+
+#[test]
+fn operator_capacity_and_explain_read_the_ledger_without_contacting_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = cli(dir.path(), args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert!(cli(dir.path(), &["init"]).status.success());
+    let first = run(&["capacity", "--json"]);
+    assert_eq!(first["hosts"][0]["used"]["slots"], 0);
+    assert_eq!(first["profiles"][0]["availability"], "fits");
+    assert!(!first.to_string().contains("FLEET_HUSKER_TOKEN"));
+    let row = run(&["enqueue", "linux-smoke", "--key", "one"]);
+    let id = row["id"].as_str().unwrap();
+    assert!(run(&["explain", id])["placement"].is_null());
+    assert!(!cli(dir.path(), &["explain", "missing"]).status.success());
+    let cfg = toml::from_str(include_str!("../fleet.example.toml")).unwrap();
+    husker_fleet::store::Store::open(&dir.path().join("state"))
+        .unwrap()
+        .admit(&cfg, 2000000000)
+        .unwrap();
+    let report = run(&["capacity"]);
+    assert_eq!(report["hosts"][0]["used"]["slots"], 1);
+    assert_eq!(
+        report["profiles"][0]["placement"]["linux-pilot"]["reason"],
+        "no_slots"
+    );
+    assert_eq!(
+        run(&["explain", id])["placement"]["linux-pilot"]["reason"],
+        "selected"
+    );
+}

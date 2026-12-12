@@ -1,4 +1,7 @@
+pub mod placement;
 use crate::config::{Config, Host, Profile};
+use placement::{Placement, Requirements};
+
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -7,6 +10,11 @@ use std::{
     path::Path,
     time::Duration,
 };
+
+enum Selection<'a> {
+    Named(&'a Profile),
+    Matching(&'a Config, Requirements),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lease {
@@ -31,6 +39,10 @@ pub struct Lease {
     pub name: String,
     pub owner: String,
     pub profile: Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Requirements>,
+    #[serde(default, skip_serializing_if = "Placement::is_empty")]
+    pub placement: Placement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,11 +79,13 @@ pub struct Lease {
 pub enum SandboxRefusal {
     Quota,
     KeyConflict,
+    NoMatch,
 }
 
 impl std::fmt::Display for SandboxRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::NoMatch => "no matching sandbox profile",
             Self::Quota => "the client already holds its maximum number of sandboxes",
             Self::KeyConflict => "request key already used for a different profile",
         })
@@ -162,10 +176,9 @@ const STANDALONE_WORK: &str =
        AND (json_extract(payload,'$.profile.sandbox') OR json_extract(payload,'$.profile.direct'))
      ORDER BY seq";
 
-const UNFINISHED_SANDBOXES: &str = "SELECT id, payload
+const UNFINISHED: &str = "SELECT payload
      FROM leases
      WHERE json_extract(payload,'$.phase') != 'finished'
-       AND json_extract(payload,'$.profile.sandbox')
      ORDER BY seq";
 
 impl Store {
@@ -347,7 +360,7 @@ impl Store {
             !key.starts_with("warm:"),
             "warm: keys are reserved for warm standby pools"
         );
-        self.enqueue_request(profile, key, None, None)
+        self.enqueue_request(profile, key, None)
     }
 
     /// Queue a sandbox for an API client. The key is scoped to the client, so
@@ -365,7 +378,32 @@ impl Store {
             crate::config::identifier(key) && key.len() <= 64,
             "sandbox key must be an identifier of at most 64 characters"
         );
-        self.claim_or_enqueue_sandbox(profile, client, key, chrono::Utc::now().timestamp())
+        self.claim_or_enqueue_sandbox(
+            Selection::Named(profile),
+            client,
+            key,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    pub fn sandbox_matching(
+        &mut self,
+        config: &Config,
+        client: &crate::config::ApiClient,
+        key: &str,
+        mut requirements: Requirements,
+    ) -> Result<Lease> {
+        ensure!(
+            requirements.valid() && crate::config::identifier(key) && key.len() <= 64,
+            "invalid sandbox request"
+        );
+        requirements.capabilities.sort();
+        self.claim_or_enqueue_sandbox(
+            Selection::Matching(config, requirements),
+            client,
+            key,
+            chrono::Utc::now().timestamp(),
+        )
     }
 
     /// Queue a pre-warmed standby sandbox owned by the controller until an API
@@ -373,7 +411,7 @@ impl Store {
     pub fn enqueue_warm(&mut self, profile: &Profile) -> Result<Lease> {
         ensure!(profile.sandbox, "warm pool requires a sandbox profile");
         let key = format!("warm:{}:{}", profile.id, uuid::Uuid::new_v4().simple());
-        self.enqueue_request(profile, &key, None, None)
+        self.enqueue_request(profile, &key, None)
     }
 
     /// Minimum remaining lifetime required before an unclaimed warm standby VM
@@ -417,13 +455,12 @@ impl Store {
 
     fn claim_or_enqueue_sandbox(
         &mut self,
-        profile: &Profile,
+        selection: Selection<'_>,
         client: &crate::config::ApiClient,
         key: &str,
         now: i64,
     ) -> Result<Lease> {
         let scoped_key = format!("api:{}:{key}", client.id);
-        let min_remaining = Self::warm_min_remaining(profile);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -436,55 +473,52 @@ impl Store {
             .optional()?
         {
             let lease: Lease = serde_json::from_str(&old)?;
-            if lease.profile.id != profile.id || lease.client.as_deref() != Some(&client.id) {
+            let same = match &selection {
+                Selection::Named(profile) => {
+                    lease.requirements.is_none() && lease.profile.id == profile.id
+                }
+                Selection::Matching(config, req) => {
+                    lease.requirements.as_ref() == Some(req)
+                        && client.profiles.contains(&lease.profile.id)
+                        && config
+                            .profiles
+                            .iter()
+                            .any(|p| p.sandbox && p.id == lease.profile.id)
+                }
+            };
+            if !same || lease.client.as_deref() != Some(&client.id) {
                 return Err(SandboxRefusal::KeyConflict.into());
             }
             return Ok(lease);
         }
-
-        // Enforce client quota across unfinished sandboxes using the partial
-        // `leases_unfinished` index so claims stay O(active) even with a large
-        // ledger of finished leases.
-        let mut held = 0u32;
-        let mut warm_candidate: Option<(String, Lease)> = None;
-        {
-            let mut stmt = tx.prepare(UNFINISHED_SANDBOXES)?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (id, payload) = row?;
-                let lease: Lease = serde_json::from_str(&payload)?;
-                if lease.client.as_deref() == Some(&client.id) {
-                    held += 1;
-                } else if warm_candidate.is_none()
-                    && lease.client.is_none()
-                    && lease.key.starts_with("warm:")
-                    && lease.profile.guest_spec_matches(profile)
-                    && lease.usable(now)
-                    && lease
-                        .deadline
-                        .is_some_and(|d| d >= now.saturating_add(min_remaining))
-                    && let Some(host) = &lease.host
-                {
-                    let drained: bool = tx
-                        .query_row(
-                            "SELECT drained FROM drains WHERE host=?1",
-                            [&host.id],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .unwrap_or(false);
-                    if !drained && !Self::circuit_open_on(&tx, &host.id, now)? {
-                        warm_candidate = Some((id, lease));
+        let active = placement::active(&tx)?;
+        let (profile, requirements) = match selection {
+            Selection::Named(profile) => (profile, None),
+            Selection::Matching(config, req) => {
+                let mut candidates = Vec::new();
+                for p in &config.profiles {
+                    if client.profiles.contains(&p.id) && req.matches(p) {
+                        let (availability, _) =
+                            placement::availability(&tx, config, &active, p, now)?;
+                        candidates.push(((availability, p.memory_mib, p.cpus, &p.id), p));
                     }
                 }
+                let (_, p) = candidates
+                    .into_iter()
+                    .min_by_key(|(rank, _)| *rank)
+                    .ok_or(SandboxRefusal::NoMatch)?;
+                (p, Some(req))
             }
-        }
-        if held >= client.max_sandboxes {
+        };
+        let held = active
+            .iter()
+            .filter(|l| l.client.as_deref() == Some(&client.id))
+            .count();
+        if held >= client.max_sandboxes as usize {
             return Err(SandboxRefusal::Quota.into());
         }
-
-        if let Some((id, mut lease)) = warm_candidate {
+        if let Some(mut lease) = placement::warm(&tx, &active, profile, now)?.cloned() {
+            lease.requirements = requirements;
             // Preserve original `enqueued_at` and `running_since` so boot
             // telemetry stays accurate; record client acquisition in `claimed_at`,
             // and adopt any updated non-guest profile metadata (`renew_secs`, `priority`).
@@ -495,18 +529,18 @@ impl Store {
             lease.renew_by = profile.renew_secs.map(|window| now + i64::from(window));
             tx.execute(
                 "UPDATE leases SET request_key=?1, payload=?2 WHERE id=?3",
-                params![scoped_key, serde_json::to_string(&lease)?, id],
+                params![scoped_key, serde_json::to_string(&lease)?, lease.id],
             )?;
             tx.commit()?;
             return Ok(lease);
         }
-        drop(tx);
-
-        self.enqueue_request(
+        Self::insert_request(
+            tx,
             profile,
             &scoped_key,
             None,
-            Some((client.id.as_str(), client.max_sandboxes)),
+            Some(&client.id),
+            requirements,
         )
     }
 
@@ -533,7 +567,7 @@ impl Store {
                 && command.iter().map(|arg| arg.len()).sum::<usize>() <= 16_384,
             "direct command requires an absolute guest executable and at most 128 arguments totaling 16 KiB"
         );
-        self.enqueue_request(profile, key, Some(command), None)
+        self.enqueue_request(profile, key, Some(command))
     }
 
     fn enqueue_request(
@@ -541,7 +575,6 @@ impl Store {
         profile: &Profile,
         key: &str,
         command: Option<&[String]>,
-        client: Option<(&str, u32)>,
     ) -> Result<Lease> {
         ensure!(
             !key.is_empty() && key.len() <= 128 && !key.chars().any(char::is_control),
@@ -559,35 +592,25 @@ impl Store {
             .optional()?;
         if let Some(old) = old {
             let lease: Lease = serde_json::from_str(&old)?;
-            if let Some((id, _)) = client {
-                // The lease keeps the profile as it was when the client asked,
-                // so a retry matches on the profile's name alone.
-                if lease.profile.id != profile.id || lease.client.as_deref() != Some(id) {
-                    return Err(SandboxRefusal::KeyConflict.into());
-                }
-                return Ok(lease);
-            }
             ensure!(
                 &lease.profile == profile
                     && lease.command.as_deref() == command
-                    && lease.client.as_deref() == client.map(|(id, _)| id),
+                    && lease.client.is_none(),
                 "request key already used for a different profile or command"
             );
             return Ok(lease);
         }
-        if let Some((id, limit)) = client {
-            let mut stmt = tx.prepare("SELECT payload FROM leases")?;
-            let mut held = 0u32;
-            for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                let lease: Lease = serde_json::from_str(&row?)?;
-                if !lease.terminal() && lease.client.as_deref() == Some(id) {
-                    held += 1;
-                }
-            }
-            if held >= limit {
-                return Err(SandboxRefusal::Quota.into());
-            }
-        }
+        Self::insert_request(tx, profile, key, command, None, None)
+    }
+
+    fn insert_request(
+        tx: rusqlite::Transaction<'_>,
+        profile: &Profile,
+        key: &str,
+        command: Option<&[String]>,
+        client: Option<&str>,
+        requirements: Option<Requirements>,
+    ) -> Result<Lease> {
         let instance: String =
             tx.query_row("SELECT value FROM meta WHERE key='instance'", [], |r| {
                 r.get(0)
@@ -607,9 +630,11 @@ impl Store {
             phase_changed_at: Some(chrono::Utc::now().timestamp()),
             finished_at: None,
             profile: profile.clone(),
+            requirements,
+            placement: Placement::new(),
             command: command.map(<[String]>::to_vec),
             command_timeout_secs: None,
-            client: client.map(|(id, _)| id.into()),
+            client: client.map(str::to_owned),
             host: None,
             phase: "queued".into(),
             deadline: None,
@@ -734,6 +759,7 @@ impl Store {
             updated.client = old.client.clone();
             updated.profile = old.profile.clone();
             updated.claimed_at = old.claimed_at;
+            updated.requirements = old.requirements.clone();
         }
         updated.cancelled |= old.cancelled;
         // A renewal only ever moves the time forward, so the later one stands.
@@ -975,16 +1001,20 @@ impl Store {
     }
 
     pub fn admit(&mut self, config: &Config, now: i64) -> Result<()> {
+        self.admit_with_exclusions(config, now, &Default::default())
+    }
+
+    pub(crate) fn admit_with_exclusions(
+        &mut self,
+        config: &Config,
+        now: i64,
+        excluded: &std::collections::BTreeMap<String, &'static str>,
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut leases: Vec<Lease> = {
-            let mut stmt = tx.prepare("SELECT payload FROM leases ORDER BY seq")?;
-            stmt.query_map([], |r| r.get::<_, String>(0))?
-                .map(|r| Ok(serde_json::from_str(&r?)?))
-                .collect::<Result<_>>()?
-        };
-        // Order queued leases dynamically across each placement: real demand
+        let mut leases = placement::active(&tx)?;
+        // Order queued leases dynamically across each placement. Real demand comes
         // ahead of warm pool replenishment, then higher priority first, then
         // live fair-share count per client/repository (updated as slots are
         // awarded in this pass), then FIFO sequence order.
@@ -1000,6 +1030,7 @@ impl Store {
         let mut remaining: Vec<usize> = (0..leases.len())
             .filter(|&i| leases[i].phase == "queued" && !leases[i].cancelled)
             .collect();
+        let mut pending: Vec<Option<&Profile>> = vec![None; leases.len()];
         while !remaining.is_empty() {
             remaining.sort_by_key(|&i| {
                 let l = &leases[i];
@@ -1010,69 +1041,50 @@ impl Store {
                     .unwrap_or(0);
                 (
                     is_warm,
-                    std::cmp::Reverse(l.profile.priority),
+                    std::cmp::Reverse(pending[i].unwrap_or(&l.profile).priority),
                     owner_active,
                     i,
                 )
             });
             let i = remaining.remove(0);
-            let mut best: Option<(&Host, (u64, u64))> = None;
-            for h in &config.hosts {
-                if !leases[i].profile.hosts.contains(&h.id) || !leases[i].profile.compatible_with(h)
-                {
-                    continue;
+            let candidate = pending[i].take();
+            let (best, decisions) = placement::evaluate(
+                &tx,
+                config,
+                &leases,
+                candidate.unwrap_or(&leases[i].profile),
+                now,
+                excluded,
+            )?;
+            if best.is_none() {
+                // Capacity can only decrease within this transaction. Re-sort a
+                // viable alternative at its priority, but keep the saved profile
+                // until that alternative actually gets the reservation.
+                for p in leases[i].alternatives(config) {
+                    if placement::evaluate(&tx, config, &leases, p, now, excluded)?
+                        .0
+                        .is_some()
+                    {
+                        pending[i] = Some(p);
+                        break;
+                    }
                 }
-                let drained: bool = tx
-                    .query_row("SELECT drained FROM drains WHERE host=?1", [&h.id], |r| {
-                        r.get(0)
-                    })
-                    .optional()?
-                    .unwrap_or(false);
-                if drained
-                    || Self::circuit_open_on(&tx, &h.id, now)?
-                    || Self::memory_blocked(&tx, h, leases[i].profile.memory_mib, now)?
-                {
+                if pending[i].is_some() {
+                    remaining.push(i);
                     continue;
-                }
-                let held: Vec<_> = leases
-                    .iter()
-                    .filter(|l| !l.terminal() && l.host.as_ref().is_some_and(|v| v.id == h.id))
-                    .collect();
-                let cpu: u64 = held.iter().map(|l| u64::from(l.profile.cpus)).sum();
-                let mem: u64 = held.iter().map(|l| u64::from(l.profile.memory_mib)).sum();
-                let p = &leases[i].profile;
-                if held.len() >= h.slots as usize
-                    || cpu + u64::from(p.cpus) > u64::from(h.cpus)
-                    || mem + u64::from(p.memory_mib) > u64::from(h.memory_mib)
-                    || (p.os == crate::config::GuestOs::Macos
-                        && held
-                            .iter()
-                            .filter(|l| l.profile.os == crate::config::GuestOs::Macos)
-                            .count()
-                            >= 2)
-                {
-                    continue;
-                }
-                // Minimize the dominant projected reservation fraction. Compare
-                // exact ratios so differently sized hosts share work in proportion
-                // to their budgets. Cleanup and uncertain operations still count.
-                let score = [
-                    (held.len() as u64 + 1, u64::from(h.slots)),
-                    (cpu + u64::from(p.cpus), u64::from(h.cpus)),
-                    (mem + u64::from(p.memory_mib), u64::from(h.memory_mib)),
-                ]
-                .into_iter()
-                .max_by(|a, b| reservation_cmp(*a, *b))
-                .expect("three resource fractions");
-                if best.is_none_or(|(current, current_score)| {
-                    reservation_cmp(score, current_score)
-                        .then_with(|| h.id.cmp(&current.id))
-                        .is_lt()
-                }) {
-                    best = Some((h, score));
                 }
             }
-            if let Some((h, _)) = best {
+            let decisions = if best.is_none() && candidate.is_some() {
+                placement::evaluate(&tx, config, &leases, &leases[i].profile, now, excluded)?.1
+            } else {
+                decisions
+            };
+            let changed = decisions != leases[i].placement;
+            leases[i].placement = decisions;
+            if let Some(h) = best {
+                if let Some(p) = candidate {
+                    leases[i].profile = p.clone();
+                }
                 leases[i].host = Some(h.clone());
                 // VM lifetime starts immediately before creation, not while waiting reserved.
                 leases[i].deadline = None;
@@ -1083,6 +1095,8 @@ impl Store {
                 *active_by_owner
                     .entry(Self::queue_owner_key(&leases[i]).to_owned())
                     .or_default() += 1;
+            }
+            if changed || best.is_some() {
                 tx.execute(
                     "UPDATE leases SET payload=?1 WHERE id=?2",
                     params![serde_json::to_string(&leases[i])?, leases[i].id],
@@ -1143,11 +1157,12 @@ mod tests {
             |row| row.get(3),
         )?;
         assert_eq!(plan, "SCAN leases USING INDEX leases_unfinished");
-        let claim_plan: String = store.conn.query_row(
-            &format!("EXPLAIN QUERY PLAN {UNFINISHED_SANDBOXES}"),
-            [],
-            |row| row.get(3),
-        )?;
+        let claim_plan: String =
+            store
+                .conn
+                .query_row(&format!("EXPLAIN QUERY PLAN {UNFINISHED}"), [], |row| {
+                    row.get(3)
+                })?;
         assert_eq!(claim_plan, "SCAN leases USING INDEX leases_unfinished");
         Ok(())
     }
