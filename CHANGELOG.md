@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.2](https://github.com/rvben/husker-fleet/compare/v0.1.1...v0.1.2) - 2026-12-12
+
+### Added
+
+- explain scheduling decisions and adapt local fleet capacity ([cbc43bc](https://github.com/rvben/husker-fleet/commit/cbc43bcd78ee3d19a382761e74f13eb8f4b60607))
+- report local fleet utilization and simulate memory increases ([00c43aa](https://github.com/rvben/husker-fleet/commit/00c43aa0ffc5fc0f92b1f1115255522e4d221cc9))
+- match local sandboxes by capability and explain placement ([bccb3f6](https://github.com/rvben/husker-fleet/commit/bccb3f6a1d7c39459cc66089ec2c924c7ad0eaf0))
+
 ## [0.1.1](https://github.com/rvben/husker-fleet/compare/v0.1.0...v0.1.1) - 2026-12-12
 
 ### Fixed
