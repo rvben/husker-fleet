@@ -172,10 +172,32 @@ pub struct Profile {
     /// Discover ready jobs instead of requiring an operator enqueue.
     #[serde(default)]
     pub automatic: bool,
+    /// Number of pre-booted, preflight-verified standby sandboxes to keep ready
+    /// for instant leasing. Only valid on `sandbox = true` profiles.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub warm_pool: u32,
+    /// Scheduling priority (0..=100, higher is scheduled first). Defaults to 50.
+    #[serde(
+        default = "default_priority",
+        skip_serializing_if = "is_default_priority"
+    )]
+    pub priority: u8,
 }
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn default_priority() -> u8 {
+    50
+}
+
+fn is_default_priority(value: &u8) -> bool {
+    *value == 50
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +252,35 @@ impl Profile {
     /// Direct jobs and sandboxes run without a CI provider.
     pub fn standalone(&self) -> bool {
         self.direct || self.sandbox
+    }
+
+    /// Whether two profiles launch identical guest VMs (ignoring scheduling and
+    /// operational metadata such as `warm_pool`, `priority`, `renew_secs`,
+    /// `labels`, and host list order).
+    pub fn guest_spec_matches(&self, other: &Self) -> bool {
+        let same_hosts = self.hosts.iter().collect::<std::collections::BTreeSet<_>>()
+            == other
+                .hosts
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>();
+        self.id == other.id
+            && self.sandbox == other.sandbox
+            && self.direct == other.direct
+            && same_hosts
+            && self.rootfs == other.rootfs
+            && self.kernel == other.kernel
+            && self.initrd == other.initrd
+            && self.os == other.os
+            && self.architecture == other.architecture
+            && self.macos_image == other.macos_image
+            && self.windows_image == other.windows_image
+            && self.cpus == other.cpus
+            && self.memory_mib == other.memory_mib
+            && self.lifetime_secs == other.lifetime_secs
+            && self.runner_user == other.runner_user
+            && self.image_marker == other.image_marker
+            && self.egress_https == other.egress_https
+            && self.public_egress_deny == other.public_egress_deny
     }
 
     pub(crate) fn notification_scope(&self) -> String {
@@ -398,6 +449,13 @@ impl Config {
                 identifier(&p.id) && profiles.insert(&p.id),
                 "invalid or duplicate profile ID"
             );
+            ensure!(p.priority <= 100, "profile priority must be 0..=100");
+            if p.warm_pool > 0 {
+                ensure!(
+                    p.sandbox && p.warm_pool <= 64 && p.lifetime_secs >= 300,
+                    "warm_pool requires a sandbox profile with lifetime_secs >= 300 and warm_pool <= 64"
+                );
+            }
             if let Some(workflow_id) = p.github_workflow_run {
                 ensure!(
                     workflow_id > 0 && p.automatic && !p.standalone() && p.gitea.is_none(),

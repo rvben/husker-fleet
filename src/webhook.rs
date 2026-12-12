@@ -255,6 +255,7 @@ async fn receive(
         };
         let now = chrono::Utc::now().timestamp();
         Store::open(&service.state)?.webhook_hint(&delivery, &digest, &scope, now)?;
+        crate::notify::wake(&service.state);
         Ok(true)
     })
     .await

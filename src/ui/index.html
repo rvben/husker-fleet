@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en" data-theme="daylight">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="husker-csrf" content="__HUSKER_CSRF__" />
+  <title>Husker Fleet · Mission Control</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail" aria-label="Primary navigation">
+      <div class="rail-brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="6" rx="1.5" />
+          <rect x="3" y="14" width="18" height="6" rx="1.5" />
+          <line x1="7" y1="7" x2="7.01" y2="7" />
+          <line x1="7" y1="17" x2="7.01" y2="17" />
+          <line x1="11" y1="7" x2="17" y2="7" />
+          <line x1="11" y1="17" x2="15" y2="17" />
+        </svg>
+        <div>
+          <div class="brand-name">Husker Fleet</div>
+          <div class="brand-sub">Mission Control</div>
+        </div>
+      </div>
+
+      <nav class="rail-nav">
+        <button class="nav-item is-active" data-view="overview" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="9" rx="1" />
+            <rect x="14" y="3" width="7" height="5" rx="1" />
+            <rect x="14" y="12" width="7" height="9" rx="1" />
+            <rect x="3" y="16" width="7" height="5" rx="1" />
+          </svg>
+          <span>Dispatch</span>
+        </button>
+        <button class="nav-item" data-view="leases" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="8" y1="6" x2="21" y2="6" />
+            <line x1="8" y1="12" x2="21" y2="12" />
+            <line x1="8" y1="18" x2="21" y2="18" />
+            <circle cx="4" cy="6" r="1" />
+            <circle cx="4" cy="12" r="1" />
+            <circle cx="4" cy="18" r="1" />
+          </svg>
+          <span>Leases</span>
+          <span class="nav-count" id="nav-active-count">0</span>
+        </button>
+        <button class="nav-item" data-view="alerts" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+            <line x1="12" y1="9" x2="12" y2="13" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+          <span>Health &amp; Alerts</span>
+          <span class="nav-count nav-count-alert" id="nav-alert-count">0</span>
+        </button>
+        <button class="nav-item" data-view="metrics" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+          </svg>
+          <span>Prometheus</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <div class="stream-indicator" id="stream-indicator">
+          <span class="pulse-dot" id="stream-dot"></span>
+          <span id="stream-label">Connecting…</span>
+        </div>
+        <button class="theme-toggle" id="theme-toggle" type="button" title="Toggle Daylight / Night Ops theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <span id="theme-label">Night Ops</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-status">
+          <span class="status-pill" id="fleet-status-pill">Loading</span>
+          <div class="telemetry-strip" id="telemetry-strip">
+            <div class="stat-pair"><span class="stat-label">Active VMs</span><span class="stat-val" id="stat-active">0</span></div>
+            <div class="stat-pair"><span class="stat-label">Queued</span><span class="stat-val" id="stat-queued">0</span></div>
+            <div class="stat-pair"><span class="stat-label">Warm Standby</span><span class="stat-val" id="stat-warm">0</span></div>
+            <div class="stat-pair"><span class="stat-label">Sandbox Ready p50</span><span class="stat-val" id="stat-p50">-</span></div>
+            <div class="stat-pair"><span class="stat-label">Oldest Queue</span><span class="stat-val" id="stat-oldest">0s</span></div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span class="clock" id="utc-clock">--:--:-- UTC</span>
+          <button class="btn btn-secondary" id="refresh-btn" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+      <!-- VIEW: OVERVIEW (DISPATCH DECK) -->
+      <section class="view is-active" id="view-overview">
+        <div class="section-block">
+          <div class="section-head">
+            <h1>Host Rack Allocation</h1>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch swatch-sandbox"></span>Sandbox</span>
+              <span class="legend-item"><span class="swatch swatch-warm"></span>Warm</span>
+              <span class="legend-item"><span class="swatch swatch-ci"></span>CI</span>
+              <span class="legend-item"><span class="swatch swatch-direct"></span>Direct</span>
+              <span class="legend-item"><span class="swatch swatch-free"></span>Free</span>
+            </div>
+          </div>
+          <div class="rack-grid" id="rack-grid"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h1>Lifecycle Swimlanes</h1>
+            <div class="section-meta" id="swimlane-meta">Real-time VM phase progression</div>
+          </div>
+          <div class="panel swimlane-panel" id="swimlane-container"></div>
+        </div>
+      </section>
+
+      <!-- VIEW: LEASES -->
+      <section class="view" id="view-leases">
+        <div class="section-head">
+          <h1>Fleet Leases</h1>
+          <div class="filter-bar">
+            <div class="segmented" id="lease-filters" role="tablist">
+              <button class="seg-btn is-active" data-filter="active" type="button">Active</button>
+              <button class="seg-btn" data-filter="all" type="button">All</button>
+              <button class="seg-btn" data-filter="sandbox" type="button">Sandboxes</button>
+              <button class="seg-btn" data-filter="warm" type="button">Warm Pool</button>
+              <button class="seg-btn" data-filter="issues" type="button">Issues</button>
+            </div>
+            <input class="search-input" id="lease-search" type="search" placeholder="Filter by ID, profile, host, client…" aria-label="Filter leases" />
+          </div>
+        </div>
+        <div class="panel table-panel">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Type</th>
+                <th>Profile</th>
+                <th>Host</th>
+                <th>Phase</th>
+                <th>Priority</th>
+                <th>TTL / Renew</th>
+                <th>Detail</th>
+                <th class="col-actions">Action</th>
+              </tr>
+            </thead>
+            <tbody id="leases-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- VIEW: ALERTS & HEALTH -->
+      <section class="view" id="view-alerts">
+        <div class="section-block">
+          <div class="section-head">
+            <h1>Operational Alerts</h1>
+            <div class="section-meta" id="alerts-summary">Checking controller observations</div>
+          </div>
+          <div class="panel" id="alerts-panel"></div>
+        </div>
+
+        <div class="section-block">
+          <div class="section-head">
+            <h1>Lifecycle Latency Breakdown</h1>
+          </div>
+          <div class="panel table-panel">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Stage</th>
+                  <th>Samples</th>
+                  <th>p50</th>
+                  <th>p95</th>
+                  <th>Max</th>
+                </tr>
+              </thead>
+              <tbody id="timings-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW: PROMETHEUS METRICS -->
+      <section class="view" id="view-metrics">
+        <div class="section-head">
+          <h1>Prometheus Exposition</h1>
+          <div class="filter-bar">
+            <input class="search-input" id="metrics-filter" type="search" placeholder="Filter metric lines…" aria-label="Filter metrics" />
+            <button class="btn btn-secondary" id="copy-metrics-btn" type="button">Copy</button>
+            <a class="btn btn-secondary" href="/metrics" target="_blank" rel="noopener">Raw /metrics</a>
+          </div>
+        </div>
+        <div class="panel metrics-panel">
+          <pre class="metrics-pre" id="metrics-pre">Loading metrics…</pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- SLIDE-OVER LEASE INSPECTOR -->
+    <aside class="drawer" id="lease-drawer" aria-hidden="true">
+      <div class="drawer-head">
+        <div>
+          <h2 id="drawer-title">Lease</h2>
+          <div class="mono drawer-sub" id="drawer-id"></div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="drawer-close" type="button">Close</button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

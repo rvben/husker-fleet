@@ -24,6 +24,7 @@ struct Remote {
     complete: bool,
     create_status: Option<StatusCode>,
     create_error: Option<Value>,
+    repo_status: Option<StatusCode>,
     jit_status: Option<StatusCode>,
     private: Option<bool>,
     vm_route_broken: bool,
@@ -149,6 +150,9 @@ async fn dispatch(
         return Json(json!(s.vm.clone().into_iter().collect::<Vec<_>>())).into_response();
     }
     if path == "/repos/example/pilot" && method == Method::GET {
+        if let Some(status) = s.repo_status {
+            return status.into_response();
+        }
         return Json(json!({"private": s.private.unwrap_or(true)})).into_response();
     }
     if path.ends_with("/generate-jitconfig") && method == Method::POST {
@@ -1517,4 +1521,76 @@ async fn windows_lifecycle_uses_bounded_worker_commands_and_cleans_up() {
     let s = remote.lock().unwrap();
     assert!(s.vm.is_none() && s.runner.is_none());
     server.abort();
+}
+
+#[tokio::test]
+async fn github_provider_outages_do_not_open_host_circuit_over_real_http() {
+    // Verify over the real HttpBackend wire that 3 consecutive GitHub 503 outages
+    // on either `GET /repos/...` (preflight) or `POST .../generate-jitconfig` (jit)
+    // do NOT open the healthy worker host's circuit breaker.
+    for (label, fail_repo, fail_jit) in [
+        ("repo_preflight_503", true, false),
+        ("jit_registration_503", false, true),
+    ] {
+        let (cfg, mut c, remote, server) = fixture().await;
+        c.store = Store::memory().unwrap();
+        {
+            let mut r = remote.lock().unwrap();
+            if fail_repo {
+                r.repo_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if fail_jit {
+                r.jit_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..3 {
+            c.store
+                .enqueue(&cfg.profiles[0], &format!("{label}-{i}"))
+                .unwrap();
+            for step in 0..5 {
+                c.tick(&cfg, now + i * 10 + step).await.unwrap();
+            }
+        }
+        let leases = c.store.all().unwrap();
+        assert_eq!(leases.len(), 3, "{label}: expected 3 leases");
+        assert!(
+            leases
+                .iter()
+                .all(|l| l.outcome.as_deref() == Some("failed")),
+            "{label}: all 3 leases should have failed due to GitHub 503"
+        );
+        let reqs = remote.lock().unwrap().requests.clone();
+        if fail_repo {
+            assert!(
+                reqs.iter()
+                    .filter(|(m, p, _)| *m == Method::GET && p == "/repos/example/pilot")
+                    .count()
+                    >= 3,
+                "{label}: expected >= 3 repo preflight requests"
+            );
+        }
+        if fail_jit {
+            assert!(
+                reqs.iter()
+                    .filter(|(m, p, _)| *m == Method::POST && p.ends_with("/generate-jitconfig"))
+                    .count()
+                    >= 3,
+                "{label}: expected >= 3 JIT registration requests"
+            );
+        }
+        assert_eq!(
+            c.store.host_circuit_failures(&cfg.hosts[0].id).unwrap(),
+            0,
+            "{label}: GitHub 503 outage must NOT record ANY host failure against the circuit breaker"
+        );
+        assert!(
+            !c.store
+                .host_circuit_open(&cfg.hosts[0].id, now + 40)
+                .unwrap(),
+            "{label}: GitHub 503 outage must NOT open the healthy host's circuit breaker"
+        );
+        server.abort();
+        let _ = server.await;
+    }
 }

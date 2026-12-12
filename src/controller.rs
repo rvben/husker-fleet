@@ -1,6 +1,6 @@
 use crate::{
     config::Config,
-    ports::{Backend, FailureKind, RemoteFailure, Session, Unprovisioned, Vm},
+    ports::{Backend, FailureKind, ProviderFailure, RemoteFailure, Session, Unprovisioned, Vm},
     store::{JobResult, Lease, Store, Work},
 };
 use anyhow::{Context, Result, ensure};
@@ -155,6 +155,7 @@ impl<B: Backend> Controller<B> {
             if !admit && l.phase == "reserved" {
                 continue;
             }
+            let phase_before = l.phase.clone();
             let boot_timeout = l
                 .host
                 .as_ref()
@@ -171,8 +172,11 @@ impl<B: Backend> Controller<B> {
                     .into(),
                 );
                 if !matches!(l.phase.as_str(), "running" | "cleaning") {
+                    let unprovisioned = error.downcast_ref::<Unprovisioned>().copied();
+                    let remote_kind = error.downcast_ref::<RemoteFailure>().map(|f| f.0);
+                    let is_provider_error = error.downcast_ref::<ProviderFailure>().is_some();
                     l.failure = Some(
-                        match error.downcast_ref::<Unprovisioned>() {
+                        match unprovisioned {
                             Some(Unprovisioned::ImageCheck) => "image_check_failed",
                             Some(Unprovisioned::BootTimeout) => "boot_timed_out",
                             None => "provisioning_failed",
@@ -182,9 +186,35 @@ impl<B: Backend> Controller<B> {
                     l.outcome = Some("failed".into());
                     l.failed_at = Some(current);
                     l.phase = "cleaning".into();
+                    // Only count host-attributable VM-creation / daemon transport
+                    // failures toward the host circuit breaker; profile image
+                    // errors, slow guest boots, 4xx rejections, and CI provider
+                    // (GitHub/Gitea) errors must never quarantine a healthy host.
+                    let is_host_vm_phase =
+                        matches!(phase_before.as_str(), "reserved" | "creating" | "booted");
+                    let is_host_failure = unprovisioned.is_none()
+                        && !is_provider_error
+                        && !matches!(
+                            remote_kind,
+                            Some(FailureKind::Rejected | FailureKind::HostMemoryPressure)
+                        )
+                        && (phase_before != "booted"
+                            || matches!(
+                                remote_kind,
+                                Some(FailureKind::NotSent | FailureKind::Ambiguous)
+                            ));
+                    if is_host_vm_phase
+                        && is_host_failure
+                        && let Some(host) = &l.host
+                    {
+                        let _ = self.store.record_host_failure(&host.id, current);
+                    }
                 }
             }
             self.store.save(&l)?;
+        }
+        if admit {
+            self.reconcile_warm_pools(config, now + started.elapsed().as_secs() as i64)?;
         }
         // Refuse to allocate over foreign/forgotten fleet VMs after a ledger fork/restore.
         // This is a single-controller guard, not distributed leader election.
@@ -224,8 +254,9 @@ impl<B: Backend> Controller<B> {
                     eligible.hosts.push(host.clone());
                 }
             }
-            self.store
-                .admit(&eligible, now + started.elapsed().as_secs() as i64)?;
+            let admit_now = now + started.elapsed().as_secs() as i64;
+            self.store.admit(&eligible, admit_now)?;
+            self.preempt_warm_for_demand(&eligible, admit_now)?;
         }
         Ok(())
     }
@@ -237,6 +268,443 @@ impl<B: Backend> Controller<B> {
         lease.deadline = None;
         lease.create_uncertain = false;
         lease.issue = Some("worker_memory_pressure".into());
+    }
+
+    /// Keep up to `profile.warm_pool` matching standby sandboxes ready for
+    /// instant leasing, rotate stale or guest-drifted warm VMs, back off after
+    /// consecutive warm provisioning failures, and avoid blocking unrelated
+    /// warm pools when another host is drained.
+    fn reconcile_warm_pools(&mut self, config: &Config, now: i64) -> Result<()> {
+        let leases = self.store.all()?;
+
+        // Cancel warm leases that belong to removed profiles, guest-drifted
+        // profiles, lowered targets, drained/circuit-open hosts, or running
+        // warm VMs below the claimable remaining-lifetime threshold. Never mark
+        // a still-booting VM as stale.
+        for lease in &leases {
+            if lease.terminal()
+                || lease.cancelled
+                || !lease.key.starts_with("warm:")
+                || lease.client.is_some()
+            {
+                continue;
+            }
+            let current = config
+                .profiles
+                .iter()
+                .find(|p| p.id == lease.profile.id && p.sandbox);
+            let drifted_or_removed =
+                current.is_none_or(|p| p.warm_pool == 0 || !lease.profile.guest_spec_matches(p));
+            let host_unhealthy = match &lease.host {
+                Some(h) => {
+                    self.store.drained(&h.id)? || self.store.host_circuit_open(&h.id, now)?
+                }
+                None => false,
+            };
+            let min_rem = Store::warm_min_remaining(&lease.profile);
+            let stale = lease.phase == "running"
+                && lease
+                    .deadline
+                    .is_some_and(|d| d < now.saturating_add(min_rem));
+            if drifted_or_removed || host_unhealthy || stale {
+                let _ = self.store.cancel_unclaimed_warm(&lease.id);
+            }
+        }
+
+        // Re-read after cancellations so counts reflect only live matching warm VMs.
+        let leases = self.store.all()?;
+        for profile in config
+            .profiles
+            .iter()
+            .filter(|p| p.sandbox && p.warm_pool > 0)
+        {
+            // Pause warm replenishment for THIS profile only if real queued
+            // work targets an overlapping healthy (non-drained, non-circuit) host.
+            let mut overlapping_demand = false;
+            for l in leases
+                .iter()
+                .filter(|l| l.phase == "queued" && !l.cancelled && !l.key.starts_with("warm:"))
+            {
+                for h_id in &l.profile.hosts {
+                    if profile.hosts.contains(h_id)
+                        && !self.store.drained(h_id)?
+                        && !self.store.host_circuit_open(h_id, now)?
+                    {
+                        overlapping_demand = true;
+                        break;
+                    }
+                }
+                if overlapping_demand {
+                    break;
+                }
+            }
+            if overlapping_demand {
+                continue;
+            }
+            // Exponential backoff if recent warm attempts for this exact guest
+            // spec failed OR became ready already past the claimable lifetime
+            // floor (slow boot > half lifetime). Resets immediately on any
+            // claimable warm VM (whether still unclaimed OR already claimed by
+            // a client) or on a guest-spec change.
+            let min_rem = Store::warm_min_remaining(profile);
+            let mut consecutive_failures = 0u32;
+            let mut last_failed_at: Option<i64> = None;
+            for lease in leases.iter().rev() {
+                let is_warm_origin = lease.key.starts_with("warm:") || lease.claimed_at.is_some();
+                if !is_warm_origin || lease.profile.id != profile.id {
+                    continue;
+                }
+                if !lease.profile.guest_spec_matches(profile) {
+                    break;
+                }
+                let became_ready_already_stale = lease.running_since.is_some_and(|ready| {
+                    lease
+                        .deadline
+                        .is_some_and(|d| d < ready.saturating_add(min_rem))
+                });
+                let warm_crashed_unclaimed = lease.claimed_at.is_none()
+                    && matches!(
+                        lease.outcome.as_deref(),
+                        Some(
+                            "failed"
+                                | "sandbox_vm_stopped"
+                                | "vm_disappeared"
+                                | "sandbox_vm_replaced"
+                        )
+                    );
+                let is_warm_failure = lease.outcome.as_deref() == Some("failed")
+                    || became_ready_already_stale
+                    || warm_crashed_unclaimed;
+                if lease.running_since.is_some() && !is_warm_failure {
+                    break;
+                }
+                if is_warm_failure {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if last_failed_at.is_none() {
+                        last_failed_at = lease
+                            .failed_at
+                            .or(lease.running_since)
+                            .or(lease.finished_at);
+                    }
+                }
+            }
+            if consecutive_failures > 0
+                && let Some(failed_at) = last_failed_at
+            {
+                let shift = (consecutive_failures - 1).min(5);
+                let backoff = (30i64.saturating_mul(1i64 << shift)).min(600);
+                if now < failed_at.saturating_add(backoff) {
+                    continue;
+                }
+            }
+
+            let mut matching_warm: Vec<&Lease> = Vec::new();
+            for l in &leases {
+                if l.terminal()
+                    || l.cancelled
+                    || l.phase == "cleaning"
+                    || l.client.is_some()
+                    || !l.key.starts_with("warm:")
+                    || !l.profile.guest_spec_matches(profile)
+                {
+                    continue;
+                }
+                if let Some(h) = &l.host
+                    && (self.store.drained(&h.id)? || self.store.host_circuit_open(&h.id, now)?)
+                {
+                    continue;
+                }
+                if l.phase == "running"
+                    && l.deadline.is_some_and(|d| d < now.saturating_add(min_rem))
+                {
+                    continue;
+                }
+                matching_warm.push(l);
+            }
+            let target = profile.warm_pool as usize;
+            if matching_warm.len() < target {
+                for _ in matching_warm.len()..target {
+                    self.store.enqueue_warm(profile)?;
+                }
+            } else if matching_warm.len() > target {
+                for excess in matching_warm.iter().skip(target) {
+                    let _ = self.store.cancel_unclaimed_warm(&excess.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// If any real (non-warm) lease remained queued after `admit`, preempt the
+    /// smallest set of unclaimed idle warm VMs on a healthy eligible host that
+    /// allows the blocked workload to fit (slots, CPUs, memory, macOS cap),
+    /// ordering queued demand by `admit`'s priority and fair-share key,
+    /// respecting memory-refusal blocks and non-stuck in-flight cleanups, and
+    /// never cancelling anything if no set of warm VMs can make the demand fit.
+    fn preempt_warm_for_demand(&mut self, eligible: &Config, now: i64) -> Result<()> {
+        let leases = self.store.all()?;
+        let mut remaining: Vec<usize> = (0..leases.len())
+            .filter(|&i| {
+                leases[i].phase == "queued"
+                    && !leases[i].cancelled
+                    && !leases[i].key.starts_with("warm:")
+            })
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let mut active_by_owner: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for lease in &leases {
+            if !lease.terminal() && lease.phase != "queued" {
+                *active_by_owner
+                    .entry(Store::queue_owner_key(lease).to_owned())
+                    .or_default() += 1;
+            }
+        }
+        // Track per-host resources that will remain held AFTER healthy in-flight
+        // warm cleanups finish (excluding stuck/uncertain/overdue cleanups).
+        // Also track a virtual reservation for already-accounted blocked demand
+        // so two queued jobs don't double-count the same freeing slot.
+        #[derive(Default, Clone, Copy)]
+        struct Usage {
+            slots: usize,
+            cpus: u64,
+            mem: u64,
+            macos: usize,
+        }
+        impl Usage {
+            fn add_profile(&mut self, p: &crate::config::Profile) {
+                self.slots += 1;
+                self.cpus += u64::from(p.cpus);
+                self.mem += u64::from(p.memory_mib);
+                if p.os == crate::config::GuestOs::Macos {
+                    self.macos += 1;
+                }
+            }
+            fn sub_profile(&mut self, p: &crate::config::Profile) {
+                self.slots = self.slots.saturating_sub(1);
+                self.cpus = self.cpus.saturating_sub(u64::from(p.cpus));
+                self.mem = self.mem.saturating_sub(u64::from(p.memory_mib));
+                if p.os == crate::config::GuestOs::Macos {
+                    self.macos = self.macos.saturating_sub(1);
+                }
+            }
+        }
+        let mut projected: std::collections::HashMap<&str, Usage> =
+            std::collections::HashMap::new();
+        for l in &leases {
+            if l.terminal() {
+                continue;
+            }
+            let Some(h) = &l.host else {
+                continue;
+            };
+            // A healthy cancelling/cleaning warm VM is about to free its resources.
+            // Only treat a lease as stuck if it has uncertain state OR has actually
+            // been sitting in `cleaning` for over 60 seconds (not a long-running
+            // warm VM that was just cancelled a moment ago).
+            let stuck_cleanup = l.create_uncertain
+                || l.registration_uncertain
+                || (l.phase == "cleaning"
+                    && l.phase_changed_at
+                        .is_some_and(|changed| now.saturating_sub(changed) > 60));
+            let healthy_freeing_warm = l.key.starts_with("warm:")
+                && l.client.is_none()
+                && (l.cancelled || l.phase == "cleaning")
+                && !stuck_cleanup;
+            if healthy_freeing_warm {
+                continue;
+            }
+            projected
+                .entry(h.id.as_str())
+                .or_default()
+                .add_profile(&l.profile);
+        }
+
+        let fits = |host: &crate::config::Host, u: Usage, p: &crate::config::Profile| -> bool {
+            u.slots < host.slots as usize
+                && u.cpus + u64::from(p.cpus) <= u64::from(host.cpus)
+                && u.mem + u64::from(p.memory_mib) <= u64::from(host.memory_mib)
+                && (p.os != crate::config::GuestOs::Macos || u.macos < 2)
+        };
+
+        let mut preempted_ids = std::collections::HashSet::new();
+        while !remaining.is_empty() {
+            // Match `Store::admit`'s exact priority + live fair-share + FIFO order.
+            remaining.sort_by_key(|&i| {
+                let l = &leases[i];
+                let owner_active = active_by_owner
+                    .get(Store::queue_owner_key(l))
+                    .copied()
+                    .unwrap_or(0);
+                (std::cmp::Reverse(l.profile.priority), owner_active, i)
+            });
+            let demand = &leases[remaining.remove(0)];
+
+            let mut eligible_hosts = Vec::new();
+            for h in &eligible.hosts {
+                if demand.profile.hosts.contains(&h.id)
+                    && demand.profile.compatible_with(h)
+                    && !self.store.drained(&h.id)?
+                    && !self.store.host_circuit_open(&h.id, now)?
+                    && !self
+                        .store
+                        .worker_memory_blocked(h, demand.profile.memory_mib, now)?
+                {
+                    eligible_hosts.push(h);
+                }
+            }
+            if eligible_hosts.is_empty() {
+                continue;
+            }
+            // If an eligible host will ALREADY fit `demand` once its in-flight
+            // cleanups finish, reserve that projected capacity and do not kill more VMs.
+            if let Some(host) = eligible_hosts.iter().find(|h| {
+                let u = projected.get(h.id.as_str()).copied().unwrap_or_default();
+                fits(h, u, &demand.profile)
+            }) {
+                projected
+                    .entry(host.id.as_str())
+                    .or_default()
+                    .add_profile(&demand.profile);
+                *active_by_owner
+                    .entry(Store::queue_owner_key(demand).to_owned())
+                    .or_default() += 1;
+                continue;
+            }
+
+            // Otherwise, find the eligible host where cancelling the smallest
+            // set of idle warm VMs makes `demand` fit cleanly. Try deficit-weighted,
+            // memory-first, and CPU-first orderings, pruning any redundant victims.
+            let mut best_plan: Option<(&crate::config::Host, Vec<&Lease>, Usage)> = None;
+            for host in &eligible_hosts {
+                let u_base = projected.get(host.id.as_str()).copied().unwrap_or_default();
+                let base_candidates: Vec<&Lease> = leases
+                    .iter()
+                    .filter(|l| {
+                        !l.terminal()
+                            && !l.cancelled
+                            && l.phase != "cleaning"
+                            && l.client.is_none()
+                            && l.key.starts_with("warm:")
+                            && !preempted_ids.contains(&l.id)
+                            && l.host.as_ref().is_some_and(|vh| vh.id == host.id)
+                    })
+                    .collect();
+                if base_candidates.is_empty() {
+                    continue;
+                }
+                let need_slots = (u_base.slots + 1).saturating_sub(host.slots as usize);
+                let need_cpus = (u_base.cpus + u64::from(demand.profile.cpus))
+                    .saturating_sub(u64::from(host.cpus));
+                let need_mem = (u_base.mem + u64::from(demand.profile.memory_mib))
+                    .saturating_sub(u64::from(host.memory_mib));
+                let need_macos = if demand.profile.os == crate::config::GuestOs::Macos {
+                    (u_base.macos + 1).saturating_sub(2)
+                } else {
+                    0
+                };
+
+                for strategy in 0..3 {
+                    let mut candidates = base_candidates.clone();
+                    match strategy {
+                        0 => {
+                            // Deficit-weighted score: prioritize VMs that relieve the active bottleneck(s).
+                            candidates.sort_by_key(|l| {
+                                let mut score = 0u64;
+                                if need_slots > 0 {
+                                    score += 1000;
+                                }
+                                if let Some(part) = (u64::from(l.profile.cpus).min(need_cpus)
+                                    * 1000)
+                                    .checked_div(need_cpus)
+                                {
+                                    score += part;
+                                }
+                                if let Some(part) = (u64::from(l.profile.memory_mib).min(need_mem)
+                                    * 1000)
+                                    .checked_div(need_mem)
+                                {
+                                    score += part;
+                                }
+                                if need_macos > 0 && l.profile.os == crate::config::GuestOs::Macos {
+                                    score += 1000;
+                                }
+                                (
+                                    std::cmp::Reverse(score),
+                                    std::cmp::Reverse(l.profile.memory_mib),
+                                    std::cmp::Reverse(l.profile.cpus),
+                                )
+                            });
+                        }
+                        1 => {
+                            candidates.sort_by_key(|l| {
+                                (
+                                    std::cmp::Reverse(l.profile.memory_mib),
+                                    std::cmp::Reverse(l.profile.cpus),
+                                )
+                            });
+                        }
+                        _ => {
+                            candidates.sort_by_key(|l| {
+                                (
+                                    std::cmp::Reverse(l.profile.cpus),
+                                    std::cmp::Reverse(l.profile.memory_mib),
+                                )
+                            });
+                        }
+                    }
+
+                    let mut u = u_base;
+                    let mut chosen: Vec<&Lease> = Vec::new();
+                    for cand in candidates {
+                        chosen.push(cand);
+                        u.sub_profile(&cand.profile);
+                        if fits(host, u, &demand.profile) {
+                            // Prune any redundant victim whose resources aren't actually needed.
+                            let mut idx = 0;
+                            while idx < chosen.len() {
+                                let mut trial = u;
+                                trial.add_profile(&chosen[idx].profile);
+                                if fits(host, trial, &demand.profile) {
+                                    chosen.remove(idx);
+                                    u = trial;
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                            let replace = best_plan
+                                .as_ref()
+                                .is_none_or(|(_, prev, _)| chosen.len() < prev.len());
+                            if replace {
+                                best_plan = Some((host, chosen, u));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((host, victims, mut u_after)) = best_plan {
+                let mut all_cancelled = true;
+                for victim in &victims {
+                    if self.store.cancel_unclaimed_warm(&victim.id)? {
+                        preempted_ids.insert(victim.id.clone());
+                    } else {
+                        all_cancelled = false;
+                    }
+                }
+                if all_cancelled {
+                    u_after.add_profile(&demand.profile);
+                    projected.insert(host.id.as_str(), u_after);
+                    *active_by_owner
+                        .entry(Store::queue_owner_key(demand).to_owned())
+                        .or_default() += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn step(
@@ -278,6 +746,12 @@ impl<B: Backend> Controller<B> {
                             return Ok(());
                         }
                         if crate::ports::definitely_not_applied(&error) {
+                            if error
+                                .downcast_ref::<RemoteFailure>()
+                                .is_some_and(|failure| failure.0 == FailureKind::NotSent)
+                            {
+                                let _ = self.store.record_host_failure(&host.id, now);
+                            }
                             l.create_uncertain = false;
                             l.phase = "finished".into();
                             l.outcome = Some("failed".into());
@@ -328,12 +802,21 @@ impl<B: Backend> Controller<B> {
                     return Ok(());
                 }
                 self.backend.preflight(l).await?;
+                if let Some(host) = &l.host {
+                    let _ = self.store.clear_host_circuit(&host.id);
+                }
                 if l.profile.sandbox {
                     // A sandbox has no command of its own. It is ready for its
                     // client as soon as the image passes preflight.
                     let ready = now + started.elapsed().as_secs() as i64;
                     l.running_since = Some(ready);
-                    l.renew_by = l.profile.renew_secs.map(|window| ready + i64::from(window));
+                    // Unclaimed warm standby VMs are bounded by hard lifetime_secs
+                    // and only start their renewal window once claimed by a client.
+                    l.renew_by = if l.key.starts_with("warm:") && l.client.is_none() {
+                        None
+                    } else {
+                        l.profile.renew_secs.map(|window| ready + i64::from(window))
+                    };
                     l.phase = "running".into();
                     l.issue = None;
                     return Ok(());
@@ -403,6 +886,9 @@ impl<B: Backend> Controller<B> {
             "running" => {
                 let Some(vm) = self.backend.vm(l).await? else {
                     l.outcome.get_or_insert_with(|| "vm_disappeared".into());
+                    if l.profile.sandbox {
+                        l.failed_at.get_or_insert(now);
+                    }
                     l.phase = "cleaning".into();
                     return Ok(());
                 };

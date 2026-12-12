@@ -26,6 +26,9 @@ pub struct Report {
     pub sandboxes: BTreeMap<&'static str, usize>,
     /// Retained sandboxes that never became ready, by failure code.
     pub sandbox_failures: BTreeMap<String, usize>,
+    /// Ready pre-warmed standby sandboxes by profile ID.
+    #[serde(default)]
+    pub warm_pool: BTreeMap<String, usize>,
     pub hosts: Vec<Capacity>,
     pub timings: BTreeMap<&'static str, Timing>,
 }
@@ -34,6 +37,8 @@ pub struct Report {
 pub struct Capacity {
     pub host: String,
     pub drained: bool,
+    #[serde(default)]
+    pub circuit_open: bool,
     pub reachable: Option<bool>,
     pub slots_used: usize,
     pub slots_total: u32,
@@ -158,9 +163,29 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
     let mut oldest_queue_seconds = 0;
     let mut sandboxes = BTreeMap::new();
     let mut sandbox_failures = BTreeMap::new();
+    let mut warm_pool: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(cfg) = &inventory {
+        for p in cfg.profiles.iter().filter(|p| p.sandbox && p.warm_pool > 0) {
+            warm_pool.entry(p.id.clone()).or_insert(0);
+        }
+    }
     for lease in &leases {
         if lease.profile.sandbox {
-            if !lease.terminal() {
+            if lease.key.starts_with("warm:") && lease.client.is_none() {
+                let host_healthy = match &lease.host {
+                    Some(h) => !store.drained(&h.id)? && !store.host_circuit_open(&h.id, now)?,
+                    None => false,
+                };
+                let min_rem = Store::warm_min_remaining(&lease.profile);
+                if lease.usable(now)
+                    && host_healthy
+                    && lease
+                        .deadline
+                        .is_some_and(|d| d >= now.saturating_add(min_rem))
+                {
+                    *warm_pool.entry(lease.profile.id.clone()).or_default() += 1;
+                }
+            } else if !lease.terminal() {
                 *sandboxes.entry(lease.sandbox_state(now)).or_default() += 1;
             } else if let Some(failure) = &lease.failure {
                 *sandbox_failures.entry(failure.clone()).or_default() += 1;
@@ -178,7 +203,10 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
             }
             continue;
         }
-        if lease.phase == "queued" && !lease.cancelled {
+        if lease.phase == "queued"
+            && !lease.cancelled
+            && !(lease.key.starts_with("warm:") && lease.client.is_none())
+        {
             if let Some(waiting) = age(now, Some(lease.enqueued_at)) {
                 oldest_queue_seconds = oldest_queue_seconds.max(waiting);
                 if waiting > 900 {
@@ -230,7 +258,11 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
                 .is_some_and(|a| a <= 120.max(cadence * 2 + 30));
             let reachable = fresh.then(|| observation["reachable"].as_bool()).flatten();
             let drained = store.drained(&host.id)?;
+            let circuit_open = store.host_circuit_open(&host.id, now)?;
             if !drained {
+                if circuit_open {
+                    alert("host_circuit_open", &host.id);
+                }
                 match reachable {
                     None => alert("host_observation_stale", &host.id),
                     Some(false) => alert("host_unreachable", &host.id),
@@ -244,6 +276,7 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
             let capacity = Capacity {
                 host: host.id.clone(),
                 drained,
+                circuit_open,
                 reachable,
                 slots_used: held.len(),
                 slots_total: host.slots,
@@ -285,9 +318,14 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         (
             "sandbox_request_to_ready",
             timing(samples(|l| {
-                l.profile
-                    .sandbox
-                    .then_some((l.enqueued_at, l.running_since?))
+                if !l.profile.sandbox || (l.key.starts_with("warm:") && l.client.is_none()) {
+                    return None;
+                }
+                if let Some(claimed) = l.claimed_at {
+                    Some((claimed, claimed))
+                } else {
+                    Some((l.enqueued_at, l.running_since?))
+                }
             })),
         ),
     ]);
@@ -306,6 +344,7 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         oldest_queue_seconds,
         sandboxes,
         sandbox_failures,
+        warm_pool,
         hosts,
         timings,
     })
@@ -394,6 +433,16 @@ pub fn metrics(report: &Report) -> String {
             ),
         );
     }
+    for (profile, ready) in &report.warm_pool {
+        add(
+            "runner_fleet_warm_pool_ready",
+            "gauge",
+            format!(
+                "runner_fleet_warm_pool_ready{{profile={}}} {ready}",
+                label(profile)
+            ),
+        );
+    }
     for host in &report.hosts {
         let labels = format!("host={}", label(&host.host));
         for (name, value) in [
@@ -413,6 +462,10 @@ pub fn metrics(report: &Report) -> String {
                 u64::from(host.memory_mib_total),
             ),
             ("runner_fleet_host_drained", u64::from(host.drained)),
+            (
+                "runner_fleet_host_circuit_open",
+                u64::from(host.circuit_open),
+            ),
             (
                 "runner_fleet_host_observation_fresh",
                 u64::from(host.reachable.is_some()),

@@ -1,0 +1,684 @@
+(() => {
+  const state = {
+    snapshot: null,
+    metricsText: "",
+    view: "overview",
+    filter: "active",
+    search: "",
+    metricsFilter: "",
+    selectedLeaseId: null,
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  let csrfToken = document.querySelector('meta[name="husker-csrf"]')?.content || "";
+
+  async function refreshCsrfToken() {
+    try {
+      const res = await fetch("/", { cache: "no-store" });
+      if (!res.ok) return false;
+      const html = await res.text();
+      const match = html.match(/<meta\s+name="husker-csrf"\s+content="([^"]+)"/i);
+      if (match && match[1]) {
+        csrfToken = match[1];
+        const meta = document.querySelector('meta[name="husker-csrf"]');
+        if (meta) meta.setAttribute("content", csrfToken);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function fmtDur(secs) {
+    if (secs === null || secs === undefined) return "-";
+    const s = Math.max(0, Math.floor(secs));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+    if (m > 0) return `${m}m ${String(r).padStart(2, "0")}s`;
+    return `${r}s`;
+  }
+
+  function leaseKind(l) {
+    if (l.key && l.key.startsWith("warm:")) return "warm";
+    if (l.profile && l.profile.sandbox) return "sandbox";
+    if (l.profile && l.profile.direct) return "direct";
+    return "ci";
+  }
+
+  function endsAt(l) {
+    if (l.deadline && l.renew_by) return Math.min(l.deadline, l.renew_by);
+    return l.deadline || l.renew_by || null;
+  }
+
+  function toast(msg) {
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    $("#toast-region").appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+
+  async function postAction(url, label) {
+    try {
+      let res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "X-Husker-UI": "1",
+          "X-Husker-CSRF": csrfToken,
+        },
+      });
+      // If the UI process restarted, its per-process CSRF token rotated:
+      // refresh the token once and retry cleanly without requiring page reload.
+      if (res.status === 403 && await refreshCsrfToken()) {
+        res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "X-Husker-UI": "1",
+            "X-Husker-CSRF": csrfToken,
+          },
+        });
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      toast(label);
+      await fetchSnapshot();
+    } catch (err) {
+      toast(`Action failed: ${err.message}`);
+    }
+  }
+
+  function renderTopbar(snap) {
+    const r = snap.health;
+    const leases = snap.leases || [];
+    const active = leases.filter((l) => l.phase !== "finished").length;
+    const queued = leases.filter((l) => l.phase === "queued" && !l.cancelled).length;
+    const warm = Object.values(r.warm_pool || {}).reduce((a, b) => a + b, 0);
+    const p50 = r.timings?.sandbox_request_to_ready?.count > 0
+      ? fmtDur(r.timings.sandbox_request_to_ready.p50_seconds)
+      : "-";
+
+    const pill = $("#fleet-status-pill");
+    pill.textContent = r.status === "ok" ? "Healthy" : `Degraded (${r.alerts.length})`;
+    pill.className = `status-pill ${r.status === "ok" ? "is-ok" : "is-degraded"}`;
+
+    $("#stat-active").textContent = String(active);
+    $("#stat-queued").textContent = String(queued);
+    $("#stat-warm").textContent = String(warm);
+    $("#stat-p50").textContent = p50;
+    $("#stat-oldest").textContent = fmtDur(r.oldest_queue_seconds);
+
+    $("#nav-active-count").textContent = String(active);
+    const alertBadge = $("#nav-alert-count");
+    alertBadge.textContent = String(r.alerts.length);
+    alertBadge.classList.toggle("has-alerts", r.alerts.length > 0);
+  }
+
+  function renderRack(snap) {
+    const grid = $("#rack-grid");
+    const hosts = snap.health.hosts || [];
+    const leases = (snap.leases || []).filter((l) => l.phase !== "finished");
+    const hostMeta = new Map((snap.hosts || []).map((h) => [h.id, h]));
+
+    const html = hosts.length === 0
+      ? `<div class="panel empty-state"><strong>No worker hosts observed yet</strong>Start <code>husker-fleet run --live</code> or <code>husker-fleet up</code> to observe host inventory and capacity.</div>`
+      : hosts.map((h) => {
+          const meta = hostMeta.get(h.host);
+          const platform = meta ? `${meta.backend} · ${meta.architecture}` : "worker";
+          const held = leases.filter((l) => l.host && l.host.id === h.host);
+
+          const statusBadge = h.circuit_open
+            ? `<span class="badge badge-err">Circuit Open</span>`
+            : h.drained
+              ? `<span class="badge badge-warn">Drained</span>`
+              : h.reachable === true
+                ? `<span class="badge badge-ok">Online</span>`
+                : h.reachable === false
+                  ? `<span class="badge badge-err">Offline</span>`
+                  : `<span class="badge badge-muted">Pending</span>`;
+
+          const slotBlocks = [];
+          for (let i = 0; i < Math.max(h.slots_total, held.length); i++) {
+            const lease = held[i];
+            if (!lease) {
+              slotBlocks.push(`<div class="slot-block" title="Free slot"></div>`);
+            } else {
+              const kind = leaseKind(lease);
+              slotBlocks.push(
+                `<div class="slot-block is-${kind}" title="${esc(lease.profile.id)} (${esc(lease.phase)})"></div>`
+              );
+            }
+          }
+
+          const bar = (label, used, total, unit = "") => {
+            const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+            const cls = pct >= 90 ? "is-high" : pct >= 70 ? "is-warn" : "";
+            return `
+              <div class="bar-cell">
+                <div class="bar-top"><span>${label}</span><strong>${used}/${total}${unit}</strong></div>
+                <div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
+              </div>`;
+          };
+
+          const actionBtn = h.drained
+            ? `<button class="btn btn-secondary btn-sm" data-host-resume="${esc(h.host)}" data-host-action="${esc(h.host)}" type="button">Resume</button>`
+            : `<button class="btn btn-secondary btn-sm" data-host-drain="${esc(h.host)}" data-host-action="${esc(h.host)}" type="button">Drain</button>`;
+
+          return `
+            <article class="host-blade">
+              <div class="host-head">
+                <div class="host-title">
+                  <span class="host-name">${esc(h.host)}</span>
+                  <span class="host-platform">${esc(platform)}</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  ${statusBadge}
+                  ${actionBtn}
+                </div>
+              </div>
+              <div class="slot-strip" aria-label="Slot allocation">${slotBlocks.join("")}</div>
+              <div class="host-bars">
+                ${bar("Slots", h.slots_used, h.slots_total)}
+                ${bar("vCPU", h.cpus_used, h.cpus_total)}
+                ${bar("Memory", h.memory_mib_used, h.memory_mib_total, " MiB")}
+              </div>
+            </article>`;
+        }).join("");
+
+    if (grid.dataset.lastHtml === html) {
+      return;
+    }
+    const active = document.activeElement;
+    const focusedHost = active && grid.contains(active) ? active.dataset?.hostAction : null;
+    grid.dataset.lastHtml = html;
+    grid.innerHTML = html;
+    if (focusedHost) {
+      const nextBtn = Array.from(grid.querySelectorAll("[data-host-action]"))
+        .find((el) => el.dataset.hostAction === focusedHost);
+      if (nextBtn) nextBtn.focus({ preventScroll: true });
+    }
+  }
+
+  function renderSwimlanes(snap) {
+    const container = $("#swimlane-container");
+    const now = snap.health.observed_at || Math.floor(Date.now() / 1000);
+    const leases = [...(snap.leases || [])]
+      .sort((a, b) => {
+        const aTerm = a.phase === "finished" ? 1 : 0;
+        const bTerm = b.phase === "finished" ? 1 : 0;
+        if (aTerm !== bTerm) return aTerm - bTerm;
+        return (b.enqueued_at || 0) - (a.enqueued_at || 0);
+      })
+      .slice(0, 12);
+
+    if (leases.length === 0) {
+      container.innerHTML = `<div class="empty-state"><strong>No leases in the ledger yet</strong>Submit a direct job, lease a sandbox, or enable discovery to watch VM lifecycles here.</div>`;
+      return;
+    }
+
+    const maxSpan = Math.max(
+      10,
+      ...leases.map((l) => {
+        const end = l.finished_at || now;
+        return Math.max(1, end - (l.enqueued_at || end));
+      })
+    );
+
+    container.innerHTML = leases.map((l) => {
+      const t0 = l.enqueued_at || now;
+      const tEnd = l.finished_at || now;
+      const tRes = l.reserved_at || (l.phase === "queued" ? tEnd : t0);
+      const tRun = l.running_since || (l.phase === "running" ? tEnd : null);
+
+      const qDur = Math.max(0, tRes - t0);
+      const bootEnd = tRun || (l.failed_at || tEnd);
+      const bDur = Math.max(0, bootEnd - tRes);
+      const rDur = tRun ? Math.max(0, tEnd - tRun) : 0;
+
+      const pct = (d) => Math.max(d > 0 ? 2 : 0, Math.min(100, (d / maxSpan) * 100));
+      const kind = leaseKind(l);
+      const endTs = endsAt(l);
+      const ttlLabel = l.phase === "finished"
+        ? (l.outcome || "finished")
+        : endTs
+          ? `${fmtDur(endTs - now)} left`
+          : l.phase;
+
+      return `
+        <div class="swimlane-row" data-inspect-lease="${esc(l.id)}">
+          <div class="swimlane-label">
+            <span class="swimlane-profile">${esc(l.profile.id)}</span>
+            <span class="swimlane-sub">${esc(l.id.slice(0, 8))} · ${esc(l.host ? l.host.id : "unplaced")}</span>
+          </div>
+          <div class="swimlane-track" title="Queued ${fmtDur(qDur)} · Boot ${fmtDur(bDur)} · Active ${fmtDur(rDur)}">
+            ${qDur > 0 ? `<div class="seg-queue" style="width:${pct(qDur)}%"></div>` : ""}
+            ${bDur > 0 ? `<div class="${l.failed_at && !tRun ? "seg-fail" : "seg-boot"}" style="width:${pct(bDur)}%"></div>` : ""}
+            ${rDur > 0 ? `<div class="seg-run ${kind === "sandbox" ? "is-sandbox" : ""}" style="width:${pct(rDur)}%"></div>` : ""}
+          </div>
+          <div class="swimlane-ttl">${esc(ttlLabel)}</div>
+        </div>`;
+    }).join("");
+  }
+
+  function phaseBadge(phase, cancelled) {
+    if (cancelled && phase !== "finished") return `<span class="badge badge-warn">cancelling</span>`;
+    if (phase === "running") return `<span class="badge badge-ok">running</span>`;
+    if (phase === "finished") return `<span class="badge badge-muted">finished</span>`;
+    if (phase === "cleaning") return `<span class="badge badge-warn">cleaning</span>`;
+    return `<span class="badge badge-info">${esc(phase)}</span>`;
+  }
+
+  function renderLeases(snap) {
+    const tbody = $("#leases-tbody");
+    const now = snap.health.observed_at || Math.floor(Date.now() / 1000);
+    const q = state.search.trim().toLowerCase();
+
+    const filtered = (snap.leases || [])
+      .filter((l) => {
+        if (state.filter === "active" && l.phase === "finished") return false;
+        if (state.filter === "sandbox" && !(l.profile && l.profile.sandbox)) return false;
+        if (state.filter === "warm" && !(l.key && l.key.startsWith("warm:"))) return false;
+        if (state.filter === "issues" && !(l.issue || l.failure || l.outcome === "failed")) return false;
+        if (!q) return true;
+        const hay = [l.id, l.key, l.profile?.id, l.host?.id, l.client, l.phase, l.issue, l.outcome]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(q);
+      })
+      .sort((a, b) => {
+        const at = a.phase === "finished" ? 1 : 0;
+        const bt = b.phase === "finished" ? 1 : 0;
+        if (at !== bt) return at - bt;
+        return (b.enqueued_at || 0) - (a.enqueued_at || 0);
+      });
+
+    if (filtered.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="9"><div class="empty-state"><strong>No matching leases</strong>Adjust the filter or search query.</div></td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = filtered.map((l) => {
+      const kind = leaseKind(l);
+      const kindBadge = kind === "sandbox"
+        ? `<span class="badge badge-sandbox">SANDBOX</span>`
+        : kind === "warm"
+          ? `<span class="badge badge-info">WARM</span>`
+          : kind === "direct"
+            ? `<span class="badge badge-warn">DIRECT</span>`
+            : `<span class="badge badge-muted">CI</span>`;
+      const endTs = endsAt(l);
+      const ttl = l.phase === "finished" ? "-" : endTs ? fmtDur(endTs - now) : "pending";
+      const detail = l.issue || l.failure || l.outcome || (l.client ? `client:${l.client}` : l.key);
+      const cancelBtn = l.phase !== "finished" && !l.cancelled
+        ? `<button class="btn btn-danger btn-sm" data-cancel-lease="${esc(l.id)}" type="button">Cancel</button>`
+        : "";
+
+      return `
+        <tr data-inspect-lease="${esc(l.id)}">
+          <td class="mono">${esc(l.id.slice(0, 8))}</td>
+          <td>${kindBadge}</td>
+          <td><strong>${esc(l.profile.id)}</strong></td>
+          <td class="mono">${esc(l.host ? l.host.id : "-")}</td>
+          <td>${phaseBadge(l.phase, l.cancelled)}</td>
+          <td class="mono">${esc(l.profile.priority ?? 50)}</td>
+          <td class="mono">${esc(ttl)}</td>
+          <td>${esc(detail)}</td>
+          <td class="col-actions">${cancelBtn}</td>
+        </tr>`;
+    }).join("");
+  }
+
+  function renderAlerts(snap) {
+    const r = snap.health;
+    const panel = $("#alerts-panel");
+    $("#alerts-summary").textContent = r.alerts.length === 0
+      ? "All operational checks passing"
+      : `${r.alerts.length} active alert${r.alerts.length === 1 ? "" : "s"}`;
+
+    if (r.alerts.length === 0) {
+      panel.innerHTML = `<div class="empty-state"><strong>No active operational alerts</strong>Controller heartbeat, host reachability, cleanup pipelines and queues are clear.</div>`;
+    } else {
+      panel.innerHTML = r.alerts.map((a) => `
+        <div class="alert-row">
+          <div>
+            <div class="alert-code">${esc(a.code)}</div>
+            <div class="alert-target">target: ${esc(a.target)}</div>
+          </div>
+          <span class="badge badge-err">Active</span>
+        </div>`).join("");
+    }
+
+    const tbody = $("#timings-tbody");
+    const entries = Object.entries(r.timings || {});
+    tbody.innerHTML = entries.map(([stage, t]) => `
+      <tr>
+        <td class="mono">${esc(stage)}</td>
+        <td>${t.count}</td>
+        <td class="mono">${t.count ? fmtDur(t.p50_seconds) : "-"}</td>
+        <td class="mono">${t.count ? fmtDur(t.p95_seconds) : "-"}</td>
+        <td class="mono">${t.count ? fmtDur(t.max_seconds) : "-"}</td>
+      </tr>`).join("");
+  }
+
+  function renderMetrics() {
+    const q = state.metricsFilter.trim().toLowerCase();
+    const text = state.metricsText || "";
+    const filtered = q
+      ? text.split("\n").filter((line) => line.toLowerCase().includes(q)).join("\n")
+      : text;
+    $("#metrics-pre").textContent = filtered || "(no matching metric lines)";
+  }
+
+  function drawerFields(lease) {
+    return [
+      ["phase", "Phase", lease.phase],
+      ["host", "Host", lease.host ? `${lease.host.id} (${lease.host.backend})` : "unplaced"],
+      ["key", "Key", lease.key],
+      ["client", "Client", lease.client || "-"],
+      ["resources", "Resources", `${lease.profile.cpus} vCPU · ${lease.profile.memory_mib} MiB`],
+      ["lifetime", "Lifetime", fmtDur(lease.profile.lifetime_secs)],
+      ["vm_id", "VM ID", lease.vm_id || "-"],
+      ["outcome", "Outcome", lease.outcome || "-"],
+      ["failure", "Failure", lease.failure || "-"],
+      ["issue", "Issue", lease.issue || "-"],
+    ];
+  }
+
+  function openDrawer(leaseId) {
+    const isSame = state.selectedLeaseId === leaseId && $("#lease-drawer").classList.contains("is-open");
+    state.selectedLeaseId = leaseId;
+    const lease = (state.snapshot?.leases || []).find((l) => l.id === leaseId);
+    if (!lease) {
+      if (isSame) {
+        const notice = $("#drawer-gone");
+        if (notice) notice.hidden = false;
+      }
+      return;
+    }
+    $("#drawer-title").textContent = `${lease.profile.id} (${leaseKind(lease)})`;
+    $("#drawer-id").textContent = lease.id;
+    const fields = drawerFields(lease);
+    const canCancel = lease.phase !== "finished" && !lease.cancelled;
+
+    // Patch in-place when already open for the same lease so `<details>` open
+    // state and keyboard focus are preserved across live SSE ticks.
+    if (isSame && $("#drawer-kv")) {
+      const notice = $("#drawer-gone");
+      if (notice) notice.hidden = true;
+      for (const [key, , val] of fields) {
+        const el = $(`[data-kv="${key}"]`);
+        if (el) el.textContent = String(val);
+      }
+      const btn = $("#drawer-cancel-btn");
+      if (btn) btn.hidden = !canCancel;
+      const raw = $("#drawer-raw");
+      if (raw) raw.textContent = JSON.stringify(lease, null, 2);
+      return;
+    }
+
+    $("#drawer-body").innerHTML = `
+      <div class="badge badge-warn" id="drawer-gone" hidden>Lease is no longer in the live window</div>
+      <div class="kv-grid" id="drawer-kv">
+        ${fields.map(([k, label, v]) => `<div class="kv-k">${esc(label)}</div><div class="kv-v mono" data-kv="${esc(k)}">${esc(v)}</div>`).join("")}
+      </div>
+      <button class="btn btn-danger" id="drawer-cancel-btn" data-cancel-lease="${esc(lease.id)}" type="button" ${canCancel ? "" : "hidden"}>Cancel Lease</button>
+      <details>
+        <summary style="cursor:pointer;color:var(--ink-muted);font-size:12.5px;">Raw ledger record</summary>
+        <pre class="metrics-pre" id="drawer-raw" style="margin-top:8px;">${esc(JSON.stringify(lease, null, 2))}</pre>
+      </details>`;
+    $("#lease-drawer").classList.add("is-open");
+    $("#lease-drawer").setAttribute("aria-hidden", "false");
+  }
+
+  function closeDrawer() {
+    state.selectedLeaseId = null;
+    $("#lease-drawer").classList.remove("is-open");
+    $("#lease-drawer").setAttribute("aria-hidden", "true");
+  }
+
+  function renderAll() {
+    if (!state.snapshot) return;
+    renderTopbar(state.snapshot);
+    renderRack(state.snapshot);
+    renderSwimlanes(state.snapshot);
+    renderLeases(state.snapshot);
+    renderAlerts(state.snapshot);
+    if (state.selectedLeaseId) openDrawer(state.selectedLeaseId);
+  }
+
+  let authPrompted = false;
+  let authCancelled = false;
+
+  async function authenticatePrompt() {
+    if (authPrompted || authCancelled) return false;
+    authPrompted = true;
+    const token = window.prompt("Mission Control requires HUSKER_FLEET_UI_TOKEN:");
+    authPrompted = false;
+    if (!token) {
+      authCancelled = true;
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      const dot = $("#stream-dot");
+      const label = $("#stream-label");
+      if (dot) dot.className = "pulse-dot is-down";
+      if (label) label.textContent = "Auth required (click Refresh)";
+      return false;
+    }
+    let res = await fetch("/api/auth", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Husker-UI": "1",
+        "X-Husker-CSRF": csrfToken,
+      },
+      body: JSON.stringify({ token }),
+    });
+    if (res.status === 403 && await refreshCsrfToken()) {
+      res = await fetch("/api/auth", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Husker-UI": "1",
+          "X-Husker-CSRF": csrfToken,
+        },
+        body: JSON.stringify({ token }),
+      });
+    }
+    if (res.ok) {
+      toast("Authenticated");
+      return true;
+    }
+    toast("Invalid UI token");
+    return false;
+  }
+
+  async function fetchSnapshot() {
+    const res = await fetch("/api/snapshot");
+    if (res.status === 401) {
+      if (await authenticatePrompt()) {
+        await fetchSnapshot();
+        connectStream();
+      }
+      return;
+    }
+    if (!res.ok) return;
+    state.snapshot = await res.json();
+    renderAll();
+  }
+
+  async function fetchMetrics() {
+    const res = await fetch("/metrics");
+    if (!res.ok) return;
+    state.metricsText = await res.text();
+    renderMetrics();
+  }
+
+  let eventSource = null;
+
+  function connectStream() {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    const dot = $("#stream-dot");
+    const label = $("#stream-label");
+    const es = new EventSource("/api/events");
+    eventSource = es;
+    let authCheckTimer = null;
+    es.onopen = () => {
+      if (authCheckTimer) {
+        clearTimeout(authCheckTimer);
+        authCheckTimer = null;
+      }
+      dot.className = "pulse-dot is-live";
+      label.textContent = "Live stream";
+      // Refresh CSRF token on reconnect in case the UI server restarted.
+      refreshCsrfToken();
+    };
+    es.onmessage = (ev) => {
+      try {
+        state.snapshot = JSON.parse(ev.data);
+        renderAll();
+      } catch (_) {}
+    };
+    es.onerror = () => {
+      dot.className = "pulse-dot is-down";
+      label.textContent = "Reconnecting…";
+      // EventSource does not auto-retry after non-200 responses (e.g. 401 after
+      // token rotation or 503 too_many_streams): probe /api/snapshot and reopen
+      // the stream if EventSource transitioned to CLOSED.
+      if (!authCheckTimer && !authCancelled) {
+        authCheckTimer = setTimeout(async () => {
+          authCheckTimer = null;
+          try {
+            await fetchSnapshot();
+          } catch (_) {
+            // Network/probe error: still attempt to reopen the closed stream.
+          }
+          if (!authCancelled && eventSource === es && es.readyState === EventSource.CLOSED) {
+            connectStream();
+          }
+        }, 2000);
+      }
+    };
+  }
+
+  function updateClock() {
+    const d = new Date();
+    $("#utc-clock").textContent = d.toISOString().slice(11, 19) + " UTC";
+  }
+
+  // Navigation
+  $$(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.view = btn.dataset.view;
+      $$(".nav-item").forEach((b) => b.classList.toggle("is-active", b === btn));
+      $$(".view").forEach((v) => v.classList.toggle("is-active", v.id === `view-${state.view}`));
+      if (state.view === "metrics") fetchMetrics();
+    });
+  });
+
+  // Theme toggle
+  $("#theme-toggle").addEventListener("click", () => {
+    const root = document.documentElement;
+    const next = root.dataset.theme === "night" ? "daylight" : "night";
+    root.dataset.theme = next;
+    localStorage.setItem("husker-fleet-theme", next);
+    $("#theme-label").textContent = next === "night" ? "Daylight" : "Night Ops";
+  });
+
+  const savedTheme = localStorage.getItem("husker-fleet-theme");
+  if (savedTheme === "night") {
+    document.documentElement.dataset.theme = "night";
+    $("#theme-label").textContent = "Daylight";
+  }
+
+  // Filters & search
+  $$("#lease-filters .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filter = btn.dataset.filter;
+      $$("#lease-filters .seg-btn").forEach((b) => b.classList.toggle("is-active", b === btn));
+      if (state.snapshot) renderLeases(state.snapshot);
+    });
+  });
+
+  $("#lease-search").addEventListener("input", (e) => {
+    state.search = e.target.value;
+    if (state.snapshot) renderLeases(state.snapshot);
+  });
+
+  $("#metrics-filter").addEventListener("input", (e) => {
+    state.metricsFilter = e.target.value;
+    renderMetrics();
+  });
+
+  $("#copy-metrics-btn").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(state.metricsText);
+    toast("Copied Prometheus metrics");
+  });
+
+  $("#refresh-btn").addEventListener("click", () => {
+    authCancelled = false;
+    fetchSnapshot();
+    if (!eventSource) connectStream();
+    if (state.view === "metrics") fetchMetrics();
+  });
+
+  $("#drawer-close").addEventListener("click", closeDrawer);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeDrawer();
+  });
+
+  // Delegated actions
+  document.addEventListener("click", (e) => {
+    const drain = e.target.closest("[data-host-drain]");
+    if (drain) {
+      e.stopPropagation();
+      const host = drain.dataset.hostDrain;
+      postAction(`/api/hosts/${encodeURIComponent(host)}/drain`, `Drained host ${host}`);
+      return;
+    }
+    const resume = e.target.closest("[data-host-resume]");
+    if (resume) {
+      e.stopPropagation();
+      const host = resume.dataset.hostResume;
+      postAction(`/api/hosts/${encodeURIComponent(host)}/resume`, `Resumed host ${host}`);
+      return;
+    }
+    const cancel = e.target.closest("[data-cancel-lease]");
+    if (cancel) {
+      e.stopPropagation();
+      const id = cancel.dataset.cancelLease;
+      if (!window.confirm(`Cancel lease ${id.slice(0, 8)}? Its guest VM will be destroyed.`)) {
+        return;
+      }
+      postAction(`/api/leases/${encodeURIComponent(id)}/cancel`, `Cancellation requested for ${id.slice(0, 8)}`);
+      return;
+    }
+    const inspect = e.target.closest("[data-inspect-lease]");
+    if (inspect) {
+      openDrawer(inspect.dataset.inspectLease);
+    }
+  });
+
+  updateClock();
+  setInterval(updateClock, 1000);
+  fetchSnapshot();
+  connectStream();
+})();

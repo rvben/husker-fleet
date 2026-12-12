@@ -297,10 +297,22 @@ printf '{{"id":7,"name":"%s","address":"%s","labels":["%s"],"token":"single-job-
     visible.store(false, std::sync::atomic::Ordering::Relaxed);
     let error = backend.jit(&lease).await.err().unwrap();
     assert!(error.to_string().contains("configured repository"));
+    assert!(
+        error
+            .downcast_ref::<husker_fleet::ports::ProviderFailure>()
+            .is_some(),
+        "Gitea JIT registration errors must be tagged with ProviderFailure"
+    );
     visible.store(true, std::sync::atomic::Ordering::Relaxed);
     write_registrar(&registrar, false);
     let error = backend.jit(&lease).await.err().unwrap();
     assert!(!husker_fleet::ports::definitely_not_applied(&error));
+    assert!(
+        error
+            .downcast_ref::<husker_fleet::ports::ProviderFailure>()
+            .is_some(),
+        "Gitea ambiguous JIT errors must be tagged with ProviderFailure"
+    );
     server.abort();
 }
 
@@ -350,5 +362,55 @@ async fn gitea_webhook_accepts_only_signed_scoped_events_and_deduplicates() {
     assert_eq!(hints[0].repository, format!("{origin}/{REPO}"));
     assert_eq!(hints[0].generation, 1);
     assert!(store.all().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn gitea_preflight_outage_is_tagged_as_provider_failure() {
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Healthy Husker /exec returns exit_code 0, while Gitea /api/v1/repos/... returns 503.
+    let gitea_hit = Arc::new(AtomicBool::new(false));
+    let app = Router::new()
+        .route(
+            "/v1/vms/{name}/exec",
+            post(|| async { Json(json!({"exit_code": 0, "stdout": "", "stderr": ""})) }),
+        )
+        .route(
+            "/api/v1/repos/example/homelab",
+            get({
+                let hit = gitea_hit.clone();
+                move || async move {
+                    hit.store(true, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut config = fixture(&origin);
+    config.hosts[0].url = origin.clone();
+    let mut store = Store::memory().unwrap();
+    let mut lease = store
+        .enqueue(&config.profiles[0], "gitea-preflight-503")
+        .unwrap();
+    lease.host = Some(config.hosts[0].clone());
+    let backend = HttpBackend::with_secret_source(&origin, |key| match key {
+        "FLEET_GITEA_API_TOKEN" => Ok("local-test-api".into()),
+        _ => Ok("local-test-husker".into()),
+    })
+    .unwrap();
+    let err = backend.preflight(&lease).await.unwrap_err();
+    assert!(
+        gitea_hit.load(Ordering::SeqCst),
+        "preflight must reach Gitea repo check after Husker /exec succeeds"
+    );
+    assert!(
+        err.downcast_ref::<husker_fleet::ports::ProviderFailure>()
+            .is_some(),
+        "Gitea preflight 503 must be tagged with ProviderFailure so it never opens host circuit breakers: {err:#}"
+    );
     server.abort();
 }

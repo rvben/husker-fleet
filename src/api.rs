@@ -3,6 +3,7 @@
 
 use crate::{
     config::{ApiClient, Config, identifier},
+    notify,
     ports::HttpBackend,
     sandbox::{ExecPage, ExecRequest, FileWrite, Refusal},
     store::{Lease, SandboxRefusal, Store},
@@ -13,7 +14,10 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path as UrlPath, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -37,6 +41,8 @@ const MAX_FILE_DATA_BYTES: usize = 1_398_104;
 const STREAM_SECS: u64 = 60;
 const STREAM_POLL: Duration = Duration::from_millis(500);
 const MAX_STREAMS: usize = 16;
+const MAX_EVENT_STREAMS_PER_CLIENT: usize = 4;
+const EVENT_POLL: Duration = Duration::from_millis(250);
 /// How long a stream may take to deliver its lines after it stopped following.
 const STREAM_DRAIN: Duration = Duration::from_secs(5);
 /// The most bytes one file read returns; a client reads on from `size`.
@@ -50,7 +56,45 @@ struct Service {
     blind: hmac::Key,
     /// Open output streams, which outlive the request that started them.
     streams: Arc<tokio::sync::Semaphore>,
+    /// Separate per-client cap for SSE lifecycle event streams so unauthenticated
+    /// callers or event subscribers can never starve exec output streams.
+    event_clients: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     audit: Audit,
+}
+
+struct ClientEventPermit {
+    map: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    client_id: String,
+}
+
+impl ClientEventPermit {
+    fn try_acquire(
+        map: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        client_id: String,
+    ) -> Option<Self> {
+        let mut guard = map.lock().ok()?;
+        let count = guard.entry(client_id.clone()).or_default();
+        if *count >= MAX_EVENT_STREAMS_PER_CLIENT {
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(Self { map, client_id })
+    }
+}
+
+impl Drop for ClientEventPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock()
+            && let Some(count) = guard.get_mut(&self.client_id)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.client_id);
+            }
+        }
+    }
 }
 
 /// Receives one record for each thing a client did to a sandbox: who, what,
@@ -238,6 +282,7 @@ async fn create(
     body: Bytes,
 ) -> Result<Response, Failure> {
     let audit = service.audit.clone();
+    let state_dir = service.state.clone();
     let sandbox = ledger(service, headers, move |config, client, store| {
         let request: Create = parse(&body)?;
         if !identifier(&request.key) || request.key.len() > 64 {
@@ -267,6 +312,7 @@ async fn create(
         Ok(view(&lease, client, now()))
     })
     .await?;
+    notify::wake(&state_dir);
     Ok((StatusCode::CREATED, Json(sandbox)).into_response())
 }
 
@@ -311,7 +357,8 @@ async fn release(
     headers: HeaderMap,
 ) -> Result<Json<Sandbox>, Failure> {
     let audit = service.audit.clone();
-    ledger(service, headers, move |_, client, store| {
+    let state_dir = service.state.clone();
+    let res = ledger(service, headers, move |_, client, store| {
         // A lease that finished in between has nothing left to release; any
         // other failure leaves it running, and the client has to know.
         if !owned(store, client, &id)?.terminal() {
@@ -328,7 +375,98 @@ async fn release(
         }
         Ok(Json(view(&owned(store, client, &id)?, client, now())))
     })
-    .await
+    .await?;
+    notify::wake(&state_dir);
+    Ok(res)
+}
+
+/// Push sandbox lifecycle state changes as Server-Sent Events until the sandbox
+/// reaches `ready`, `ending`, or `ended` (or 60 seconds elapse).
+async fn events(
+    State(service): State<Arc<Service>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    // Authenticate and authorize ownership BEFORE acquiring any stream permit.
+    let (client, initial) = ledger(service.clone(), headers, {
+        let id = id.clone();
+        move |_, client, store| {
+            let lease = owned(store, client, &id)?;
+            Ok((client.clone(), view(&lease, client, now())))
+        }
+    })
+    .await?;
+    let Some(permit) =
+        ClientEventPermit::try_acquire(service.event_clients.clone(), client.id.clone())
+    else {
+        return Err(UNAVAILABLE);
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_SECS);
+    let shutdown_rx = service.shutdown_rx.clone();
+    let stream = stream::unfold(
+        (
+            service,
+            client,
+            id,
+            Some(initial),
+            String::new(),
+            false,
+            permit,
+            shutdown_rx,
+        ),
+        move |(service, client, id, first, last_state, done, permit, mut shutdown_rx)| async move {
+            if done || shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return None;
+            }
+            if let Some(snap) = first {
+                let st = snap.state.to_owned();
+                let terminal = matches!(snap.state, "ready" | "ending" | "ended");
+                let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+                return Some((
+                    Ok::<Event, std::convert::Infallible>(Event::default().data(data)),
+                    (service, client, id, None, st, terminal, permit, shutdown_rx),
+                ));
+            }
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(EVENT_POLL) => {},
+                    _ = async {
+                        match shutdown_rx.as_mut() {
+                            Some(rx) => { let _ = rx.changed().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => return None,
+                }
+                let state_dir = service.state.clone();
+                let id_c = id.clone();
+                let client_c = client.clone();
+                let current = tokio::task::spawn_blocking(move || {
+                    let store = Store::open_read_only(&state_dir).ok()?;
+                    let lease = owned(&store, &client_c, &id_c).ok()?;
+                    Some(view(&lease, &client_c, now()))
+                })
+                .await
+                .ok()
+                .flatten();
+                let snap = current?;
+                if snap.state != last_state {
+                    let st = snap.state.to_owned();
+                    let terminal = matches!(snap.state, "ready" | "ending" | "ended");
+                    let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned());
+                    return Some((
+                        Ok::<Event, std::convert::Infallible>(Event::default().data(data)),
+                        (service, client, id, None, st, terminal, permit, shutdown_rx),
+                    ));
+                }
+            }
+        },
+    );
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response())
 }
 
 /// Tell Husker Fleet the client still uses the sandbox. With a renewal window in the
@@ -744,11 +882,22 @@ pub fn router(
     backend: HttpBackend,
     audit: Audit,
 ) -> Result<Router> {
+    router_with_shutdown(state, config, backend, audit, None)
+}
+
+pub fn router_with_shutdown(
+    state: PathBuf,
+    config: PathBuf,
+    backend: HttpBackend,
+    audit: Audit,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Router> {
     let blind = hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
         .map_err(|_| anyhow::anyhow!("system randomness unavailable"))?;
     Ok(Router::new()
         .route("/v1/sandboxes", post(create).get(list))
         .route("/v1/sandboxes/{id}", get(show).delete(release))
+        .route("/v1/sandboxes/{id}/events", get(events))
         .route("/v1/sandboxes/{id}/renew", post(renew))
         .route("/v1/sandboxes/{id}/exec", post(exec))
         .route("/v1/sandboxes/{id}/exec/{exec}", get(exec_output))
@@ -768,11 +917,21 @@ pub fn router(
             backend,
             blind,
             streams: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS)),
+            event_clients: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            shutdown_rx,
             audit,
         })))
 }
 
 pub async fn serve(state: &Path, config: &Path, listen: SocketAddr) -> Result<()> {
+    serve_with_shutdown(state, config, listen, None).await
+}
+
+pub async fn bind_listener(
+    state: &Path,
+    config: &Path,
+    listen: SocketAddr,
+) -> Result<(tokio::net::TcpListener, HttpBackend)> {
     ensure!(
         listen.ip().is_loopback(),
         "API listener must be loopback; use an HTTPS reverse proxy"
@@ -800,26 +959,57 @@ pub async fn serve(state: &Path, config: &Path, listen: SocketAddr) -> Result<()
     }
     Store::open(state)?; // Refuse missing state; never initialize a second fleet identity.
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(
-        listener,
-        router(
-            state.to_path_buf(),
-            config.to_path_buf(),
-            backend,
-            // The API prints nothing else, so its standard error is the
-            // audit log: one JSON object per line.
-            Arc::new(|entry| eprintln!("{entry}")),
-        )?,
-    )
-    .with_graceful_shutdown(async {
-        if let Ok(mut terminate) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! {_ = tokio::signal::ctrl_c()=>{}, _ = terminate.recv()=>{}}
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    })
-    .await?;
+    Ok((listener, backend))
+}
+
+pub async fn serve_with_shutdown(
+    state: &Path,
+    config: &Path,
+    listen: SocketAddr,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    let (listener, backend) = bind_listener(state, config, listen).await?;
+    serve_on_listener(listener, backend, state, config, shutdown).await
+}
+
+pub async fn serve_on_listener(
+    listener: tokio::net::TcpListener,
+    backend: HttpBackend,
+    state: &Path,
+    config: &Path,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    let app = router_with_shutdown(
+        state.to_path_buf(),
+        config.to_path_buf(),
+        backend,
+        // The API prints nothing else, so its standard error is the
+        // audit log: one JSON object per line.
+        Arc::new(|entry| eprintln!("{entry}")),
+        shutdown.clone(),
+    )?;
+    if let Some(mut rx) = shutdown {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                if let Ok(mut terminate) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                {
+                    tokio::select! {_ = tokio::signal::ctrl_c()=>{}, _ = terminate.recv()=>{}}
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            })
+            .await?;
+    }
     Ok(())
 }

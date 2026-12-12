@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use husker_fleet::demand;
 use husker_fleet::{
-    client, config::Config, controller::Controller, health, ports::HttpBackend, store::Store,
-    webhook,
+    client, config::Config, controller::Controller, demand, display, health, mcp, notify, ops,
+    ports::HttpBackend, store::Store, tui, ui, webhook,
 };
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, time::Duration};
 
@@ -27,6 +26,9 @@ struct Cli {
     config: PathBuf,
     #[arg(long, global = true)]
     state: Option<PathBuf>,
+    /// Force machine-readable JSON output even when attached to an interactive terminal.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -134,6 +136,87 @@ enum Command {
         #[arg(long, default_value_t = 180)]
         discovery_interval_secs: u64,
     },
+    /// Open the live interactive terminal dashboard (`top`).
+    Top,
+    /// Serve the embedded Mission Control web console and live `/metrics` on loopback.
+    Ui {
+        #[arg(long, default_value = "127.0.0.1:8789")]
+        listen: std::net::SocketAddr,
+    },
+    /// Run controller, Sandbox API, Mission Control UI and `/metrics` together under one supervisor.
+    Up {
+        #[command(flatten)]
+        boot_timeouts: BootTimeouts,
+        #[arg(long)]
+        live: bool,
+        #[arg(long, default_value_t = 5)]
+        interval_secs: u64,
+        #[arg(long)]
+        discover: bool,
+        #[arg(long, default_value_t = 180)]
+        discovery_interval_secs: u64,
+        #[arg(long, default_value = "127.0.0.1:8788")]
+        api_listen: std::net::SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:8789")]
+        ui_listen: std::net::SocketAddr,
+        /// Disable the Sandbox HTTP API even when `api_clients` are configured.
+        #[arg(long)]
+        no_api: bool,
+        /// Disable the embedded Mission Control Web UI.
+        #[arg(long)]
+        no_ui: bool,
+        /// Initialize `--state` automatically if it does not exist yet.
+        #[arg(long)]
+        init: bool,
+    },
+    /// Serve a JSON-RPC 2.0 MCP server over stdio exposing sandbox tools to AI coding agents.
+    Mcp {
+        /// The API's URL: https, or http on this machine. Defaults to FLEET_API_URL.
+        #[arg(long)]
+        api: Option<String>,
+        /// The environment variable that holds this client's API token.
+        #[arg(long, default_value = "FLEET_API_TOKEN")]
+        token_env: String,
+    },
+    /// Diagnose inventory, ledger permissions, tokens, and worker connectivity with actionable fixes.
+    Doctor,
+    /// Prepare and verify guest rootfs images.
+    Image {
+        #[command(subcommand)]
+        action: ImageAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageAction {
+    /// Prepare a bootable ext4 sandbox image and print a ready-to-paste `[[profiles]]` snippet.
+    Build {
+        /// Path to the trusted source ext4 image.
+        source: PathBuf,
+        /// Output path for the prepared ext4 image.
+        output: PathBuf,
+        /// Image marker written to /etc/runner-fleet-image.
+        #[arg(long)]
+        marker: String,
+        /// Non-root guest user account to create or verify.
+        #[arg(long, default_value = "agent")]
+        user: String,
+        /// Optional expected SHA-256 hex digest of the source image.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Profile ID for the generated TOML snippet.
+        #[arg(long, default_value = "agent-box")]
+        profile: String,
+        /// Host ID for the generated TOML snippet.
+        #[arg(long, default_value = "linux-pilot")]
+        host: String,
+        /// Guest kernel path for the generated TOML snippet.
+        #[arg(long, default_value = "/var/lib/husker/kernels/vmlinux")]
+        kernel: String,
+        /// Verify source digest and print the exact preparation command without running it.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -228,13 +311,64 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| refuse("token_missing"));
         let code = client::Client::new(&api, token)
             .unwrap_or_else(|_| refuse("api_url_invalid"))
-            .run(
-                action.clone(),
-                &mut std::io::stdout(),
-                &mut std::io::stderr(),
-            )
+            .run_stdio(action.clone())
             .await;
         std::process::exit(code);
+    }
+    if let Command::Mcp {
+        ref api,
+        ref token_env,
+    } = cli.command
+    {
+        let api = api
+            .clone()
+            .or_else(|| std::env::var("FLEET_API_URL").ok())
+            .context("FLEET_API_URL or --api is required for mcp")?;
+        let token = std::env::var(token_env)
+            .ok()
+            .filter(|t| !t.is_empty())
+            .with_context(|| format!("missing API token in {token_env}"))?;
+        let client = client::Client::new(&api, token)?;
+        return mcp::serve_stdio(client).await;
+    }
+    if matches!(cli.command, Command::Doctor) {
+        let report = ops::doctor(&cli.config, cli.state.as_deref()).await;
+        if cli.json || !display::stdout_is_tty() {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", ops::render_doctor(&report, display::use_color()));
+        }
+        ensure!(report.passed, "doctor found blocking issues");
+        return Ok(());
+    }
+    if let Command::Image {
+        action:
+            ImageAction::Build {
+                ref source,
+                ref output,
+                ref marker,
+                ref user,
+                ref sha256,
+                ref profile,
+                ref host,
+                ref kernel,
+                dry_run,
+            },
+    } = cli.command
+    {
+        let summary = ops::image_build(&ops::ImageBuildArgs {
+            source: source.clone(),
+            output: output.clone(),
+            marker: marker.clone(),
+            user: user.clone(),
+            expected_sha256: sha256.clone(),
+            profile_id: profile.clone(),
+            host: host.clone(),
+            kernel: kernel.clone(),
+            dry_run,
+        })?;
+        print!("{summary}");
+        return Ok(());
     }
     if matches!(cli.command, Command::Check) {
         load(&cli.config)?;
@@ -246,7 +380,11 @@ async fn main() -> Result<()> {
         let backend = HttpBackend::configured(&config)?;
         let config = backend.expand_config(&config).await?;
         let report = backend.probe(&config).await?;
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        if cli.json || !display::stdout_is_tty() {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", display::render_probe(&report, display::use_color()));
+        }
         ensure!(
             report.passed(),
             "remote checks failed; probe does not verify images, spare capacity or write permissions"
@@ -255,7 +393,9 @@ async fn main() -> Result<()> {
     }
     if matches!(
         cli.command,
-        Command::Tick { live: false, .. } | Command::Run { live: false, .. }
+        Command::Tick { live: false, .. }
+            | Command::Run { live: false, .. }
+            | Command::Up { live: false, .. }
     ) {
         anyhow::bail!("external mutations are disabled; pass --live only for an approved pilot");
     }
@@ -268,8 +408,193 @@ async fn main() -> Result<()> {
         println!("Private state initialized. No external systems contacted.");
         return Ok(());
     }
+    if matches!(cli.command, Command::Top) {
+        return tui::run(&state);
+    }
+    if let Command::Ui { listen } = cli.command {
+        let cfg = cli.config.exists().then_some(cli.config.as_path());
+        return ui::serve(&state, cfg, listen, None).await;
+    }
     if let Command::Api { listen } = cli.command {
         return husker_fleet::api::serve(&state, &cli.config, listen).await;
+    }
+    if let Command::Up {
+        boot_timeouts,
+        live,
+        interval_secs,
+        discover,
+        discovery_interval_secs,
+        api_listen,
+        ui_listen,
+        no_api,
+        no_ui,
+        init,
+    } = cli.command
+    {
+        if init && !state.join("fleet.sqlite3").exists() {
+            Store::init(&state)?;
+        }
+        // Acquire the controller lock BEFORE binding UI or API ports so a second
+        // `up` fails cleanly without touching ports.
+        let lock = Store::controller_lock(&state)?;
+        let config_preview = load(&cli.config)?;
+        let start_api = !no_api && !config_preview.api_clients.is_empty();
+        let start_ui = !no_ui;
+
+        // Pre-bind listeners synchronously so any port conflict aborts `up` immediately.
+        let ui_listener = if start_ui {
+            Some(
+                ui::bind_listener(&state, ui_listen)
+                    .await
+                    .with_context(|| format!("bind Mission Control UI on {ui_listen}"))?,
+            )
+        } else {
+            None
+        };
+        let api_bound = if start_api {
+            Some(
+                husker_fleet::api::bind_listener(&state, &cli.config, api_listen)
+                    .await
+                    .with_context(|| format!("bind Sandbox API on {api_listen}"))?,
+            )
+        } else {
+            None
+        };
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::spawn({
+            let shutdown_tx = shutdown_tx.clone();
+            async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+                let _ = shutdown_tx.send(true);
+            }
+        });
+
+        eprintln!("Husker Fleet up:");
+        eprintln!(
+            "  Controller: live (interval={}s, discover={})",
+            interval_secs, discover
+        );
+        if let Some(l) = &ui_listener
+            && let Ok(addr) = l.local_addr()
+        {
+            eprintln!("  Mission Control UI: http://{addr}/");
+            eprintln!("  Prometheus metrics: http://{addr}/metrics");
+        }
+        if let Some((l, _)) = &api_bound
+            && let Ok(addr) = l.local_addr()
+        {
+            eprintln!("  Sandbox API:        http://{addr}/v1/sandboxes");
+        }
+
+        let mut ui_task = ui_listener.map(|listener| {
+            let st = state.clone();
+            let cfg = cli.config.clone();
+            let rx = shutdown_rx.clone();
+            tokio::spawn(
+                async move { ui::serve_on_listener(listener, &st, Some(&cfg), Some(rx)).await },
+            )
+        });
+        let mut api_task = api_bound.map(|(listener, backend)| {
+            let st = state.clone();
+            let cfg = cli.config.clone();
+            let rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                husker_fleet::api::serve_on_listener(listener, backend, &st, &cfg, Some(rx)).await
+            })
+        });
+
+        let ctrl_fut = run_controller_loop(
+            &cli.config,
+            &state,
+            lock,
+            boot_timeouts,
+            live,
+            interval_secs,
+            discover,
+            discovery_interval_secs,
+            shutdown_rx,
+        );
+        tokio::pin!(ctrl_fut);
+
+        // Supervise all components: if any exits unexpectedly, signal shutdown
+        // and ALWAYS let the controller finish its in-flight tick cleanly before
+        // releasing `controller.lock`.
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut ctrl_done = false;
+        tokio::select! {
+            res = &mut ctrl_fut => {
+                ctrl_done = true;
+                if let Err(err) = res {
+                    first_error = Some(err);
+                }
+            }
+            res = async {
+                match ui_task.as_mut() {
+                    Some(t) => t.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                ui_task = None;
+                match res {
+                    Ok(Err(err)) => first_error = Some(err.context("Mission Control UI exited")),
+                    Err(err) => first_error = Some(anyhow::anyhow!("Mission Control UI panicked: {err}")),
+                    Ok(Ok(())) => {}
+                }
+            }
+            res = async {
+                match api_task.as_mut() {
+                    Some(t) => t.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                api_task = None;
+                match res {
+                    Ok(Err(err)) => first_error = Some(err.context("Sandbox API exited")),
+                    Err(err) => first_error = Some(anyhow::anyhow!("Sandbox API panicked: {err}")),
+                    Ok(Ok(())) => {}
+                }
+            }
+        }
+
+        let _ = shutdown_tx.send(true);
+        if !ctrl_done
+            && let Err(err) = ctrl_fut.await
+            && first_error.is_none()
+        {
+            first_error = Some(err);
+        }
+        if let Some(t) = ui_task {
+            match t.await {
+                Ok(Err(err)) if first_error.is_none() => {
+                    first_error = Some(err.context("Mission Control UI exited"));
+                }
+                Err(err) if first_error.is_none() => {
+                    first_error = Some(anyhow::anyhow!("Mission Control UI panicked: {err}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = api_task {
+            match t.await {
+                Ok(Err(err)) if first_error.is_none() => {
+                    first_error = Some(err.context("Sandbox API exited"));
+                }
+                Err(err) if first_error.is_none() => {
+                    first_error = Some(anyhow::anyhow!("Sandbox API panicked: {err}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        return Ok(());
     }
     if let Command::Webhook {
         listen,
@@ -321,20 +646,44 @@ async fn main() -> Result<()> {
         Command::Check
         | Command::Probe
         | Command::Init
+        | Command::Top
+        | Command::Ui { .. }
+        | Command::Up { .. }
+        | Command::Mcp { .. }
+        | Command::Doctor
+        | Command::Image { .. }
         | Command::Api { .. }
         | Command::Sandbox { .. }
         | Command::Webhook { .. } => unreachable!(),
-        Command::Status => println!("{}", serde_json::to_string_pretty(&store.all()?)?),
+        Command::Status => {
+            let leases = store.all()?;
+            if cli.json || !display::stdout_is_tty() {
+                println!("{}", serde_json::to_string_pretty(&leases)?);
+            } else {
+                print!(
+                    "{}",
+                    display::render_status(
+                        &leases,
+                        chrono::Utc::now().timestamp(),
+                        display::use_color()
+                    )
+                );
+            }
+        }
         Command::Health {
             check,
             include_metrics,
         } => {
             let report = health::report(&store, chrono::Utc::now().timestamp())?;
-            let mut value = serde_json::to_value(&report)?;
-            if include_metrics {
-                value["metrics"] = health::metrics(&report).into();
+            if cli.json || !display::stdout_is_tty() || include_metrics {
+                let mut value = serde_json::to_value(&report)?;
+                if include_metrics {
+                    value["metrics"] = health::metrics(&report).into();
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                print!("{}", display::render_health(&report, display::use_color()));
             }
-            println!("{}", serde_json::to_string_pretty(&value)?);
             ensure!(
                 !check || report.alerts.is_empty(),
                 "fleet operational checks failed; see JSON alerts"
@@ -364,8 +713,8 @@ async fn main() -> Result<()> {
         }
         Command::Enqueue { profile, key } => {
             ensure!(
-                !key.starts_with("auto:"),
-                "auto: request keys are reserved for discovery"
+                !key.starts_with("auto:") && !key.starts_with("warm:"),
+                "auto: and warm: request keys are reserved"
             );
             let config = load(&cli.config)?;
             let p = config
@@ -373,10 +722,9 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|p| p.id == profile)
                 .context("unknown profile")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&store.enqueue(p, &key)?)?
-            );
+            let lease = store.enqueue(p, &key)?;
+            notify::wake(&state);
+            println!("{}", serde_json::to_string_pretty(&lease)?);
         }
         Command::Submit {
             profile,
@@ -389,10 +737,9 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|p| p.id == profile)
                 .context("unknown profile")?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&store.submit(p, &key, &command)?)?
-            );
+            let lease = store.submit(p, &key, &command)?;
+            notify::wake(&state);
+            println!("{}", serde_json::to_string_pretty(&lease)?);
         }
         Command::JobResult { id } => {
             let result = store
@@ -400,7 +747,10 @@ async fn main() -> Result<()> {
                 .context("no retained result for this lease; see status")?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
-        Command::Cancel { id } => store.cancel(&id)?,
+        Command::Cancel { id } => {
+            store.cancel(&id)?;
+            notify::wake(&state);
+        }
         Command::Resolve {
             id,
             remote_requests_settled,
@@ -423,11 +773,14 @@ async fn main() -> Result<()> {
             let config = load(&cli.config)?;
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
             store.drain(&host, true)?;
+            notify::wake(&state);
         }
         Command::Resume { host } => {
             let config = load(&cli.config)?;
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
             store.drain(&host, false)?;
+            store.clear_host_circuit(&host)?;
+            notify::wake(&state);
         }
         Command::Tick {
             live,
@@ -463,46 +816,8 @@ async fn main() -> Result<()> {
             discover,
             discovery_interval_secs,
         } => {
-            ensure!(
-                live,
-                "external mutations are disabled; pass --live only for an approved pilot"
-            );
-            ensure!(
-                (1..=300).contains(&interval_secs),
-                "interval must be 1-300 seconds"
-            );
-            ensure!(
-                (30..=180).contains(&discovery_interval_secs),
-                "discovery interval must be 30-180 seconds"
-            );
-            let _lock = Store::controller_lock(&state)?;
-            let initial_config = match load(&cli.config)
-                .and_then(|c| runtime_inventory(c, &store, interval_secs))
-            {
-                Ok(config) => config,
-                Err(error) => {
-                    let Some(saved) = store.observation_value("controller:last_valid_inventory")?
-                    else {
-                        return Err(error);
-                    };
-                    let saved: Config = serde_json::from_value(saved)?;
-                    runtime_inventory(saved, &store, interval_secs)?
-                }
-            };
-            ensure!(
-                initial_config
-                    .profiles
-                    .iter()
-                    .all(|p| interval_secs <= u64::from(p.lifetime_secs) / 4),
-                "poll interval must not exceed one quarter of any profile lifetime"
-            );
-            let boot_timeouts = boot_timeouts.resolve(&initial_config)?;
-            let mut current_config = initial_config.clone();
-            let mut controller = Controller {
-                store,
-                backend: HttpBackend::configured(&initial_config)?,
-            };
-            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            drop(store);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let mut terminate =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             tokio::spawn(async move {
@@ -512,306 +827,376 @@ async fn main() -> Result<()> {
                 }
                 let _ = shutdown_tx.send(true);
             });
-            let mut discovery = None;
-            let mut revalidation: Option<DiscoveryTask> = None;
-            let mut notifications: Option<NotificationTask> = None;
-            let mut next_notification = tokio::time::Instant::now();
-            let mut next_revalidation = tokio::time::Instant::now();
-            let mut next_discovery = tokio::time::Instant::now();
-            let mut monitoring: Option<MonitoringTask> = None;
-            let mut next_monitoring = tokio::time::Instant::now();
-            loop {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                // A bad edit must not stop cleanup of existing leases. Keep the
-                // last accepted inventory until a safe replacement is available.
-                let candidate = load(&cli.config).and_then(|candidate| {
-                    let candidate = runtime_inventory(candidate, &controller.store, interval_secs)?;
-                    ensure!(
-                        serde_json::to_value(&candidate.github_app)?
-                            == serde_json::to_value(&initial_config.github_app)?,
-                        "GitHub App changes require a service restart"
-                    );
-                    Ok(candidate)
-                });
-                let admissions_enabled = candidate.is_ok();
-                match candidate {
-                    Ok(candidate) => {
-                        controller.store.observation(
-                            "controller:last_valid_inventory",
-                            &serde_json::to_value(&candidate)?,
-                        )?;
-                        current_config = candidate;
-                        record_telemetry(
-                            &controller.store,
-                            "discovery:configuration",
-                            &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":null}),
-                        );
-                    }
-                    Err(_) => {
-                        record_telemetry(
-                            &controller.store,
-                            "discovery:configuration",
-                            &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":"configuration_rejected_using_last_valid_inventory"}),
-                        );
-                    }
-                }
-                let config = current_config.clone();
-                if monitoring
-                    .as_ref()
-                    .is_some_and(tokio::task::JoinHandle::is_finished)
-                    && let Some(task) = monitoring.take()
-                    && let Ok((baseline, observations)) = task.await
-                    && baseline == serde_json::to_value(&config)?
-                {
-                    for (host, observation) in observations {
-                        if controller
-                            .store
-                            .observation(&format!("monitor:host:{host}"), &observation)
-                            .is_err()
-                        {
-                            eprintln!("monitor_observation_write_failed");
-                        }
-                    }
-                }
-                if monitoring.is_none() && tokio::time::Instant::now() >= next_monitoring {
-                    let source = controller.backend.clone();
-                    let inventory = config.clone();
-                    let baseline = serde_json::to_value(&inventory)?;
-                    monitoring = Some(tokio::spawn(async move {
-                        use futures_util::{StreamExt, stream};
-                        let observations = stream::iter(inventory.hosts).map(|host| {
-                            let source = source.clone();
-                            async move {
-                                let observed_at = chrono::Utc::now().timestamp();
-                                let reachable = tokio::time::timeout(Duration::from_secs(12), source.host_health(&host)).await.is_ok_and(|r| r.is_ok());
-                                (host.id, serde_json::json!({"observed_at":observed_at,"reachable":reachable}))
-                            }
-                        }).buffer_unordered(8).collect().await;
-                        (baseline, observations)
-                    }));
-                    next_monitoring = tokio::time::Instant::now() + Duration::from_secs(30);
-                }
-                if discover && admissions_enabled {
-                    if notifications
-                        .as_ref()
-                        .is_some_and(tokio::task::JoinHandle::is_finished)
-                        && let Some(task) = notifications.take()
-                    {
-                        match task.await {
-                            Ok(Ok((baseline, expanded, observations, hints)))
-                                if baseline == serde_json::to_value(&config)? =>
-                            {
-                                let failed = observations.iter().any(|o| o.snapshot.is_none());
-                                let reports = demand::apply_notification_refresh(
-                                    &mut controller.store,
-                                    &expanded,
-                                    observations,
-                                    &hints,
-                                    chrono::Utc::now().timestamp(),
-                                )?;
-                                record_telemetry(
-                                    &controller.store,
-                                    "discovery:webhook",
-                                    &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":if failed {Some("notification_refresh_failed")} else {None}}),
-                                );
-                                println!(
-                                    "{}",
-                                    serde_json::json!({"notification_discovery":reports})
-                                );
-                            }
-                            _ => record_telemetry(
-                                &controller.store,
-                                "discovery:webhook",
-                                &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":"notification_refresh_failed"}),
-                            ),
-                        }
-                    }
-                    if notifications.is_none() && tokio::time::Instant::now() >= next_notification {
-                        let hints = controller.store.webhook_hints()?;
-                        if !hints.is_empty() {
-                            let source = controller.backend.clone();
-                            let inventory = config.clone();
-                            notifications = Some(tokio::spawn(async move {
-                                let (expanded, observations) =
-                                    demand::notification_refresh(&inventory, &source, &hints)
-                                        .await?;
-                                Ok((
-                                    serde_json::to_value(&inventory)?,
-                                    expanded,
-                                    observations,
-                                    hints,
-                                ))
-                            }));
-                            // Coalesce bursts and bound API use; polling remains independent.
-                            next_notification =
-                                tokio::time::Instant::now() + Duration::from_secs(10);
-                        }
-                    }
-                    if discovery
-                        .as_ref()
-                        .is_some_and(tokio::task::JoinHandle::is_finished)
-                        && let Some(task) = discovery.take()
-                    {
-                        match task.await {
-                            Ok(Ok((baseline, expanded, observations)))
-                                if baseline == serde_json::to_value(&config)? =>
-                            {
-                                let reports = demand::apply(
-                                    &mut controller.store,
-                                    &expanded,
-                                    observations,
-                                    chrono::Utc::now().timestamp(),
-                                )?;
-                                record_telemetry(
-                                    &controller.store,
-                                    "discovery:catalog",
-                                    &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(), "profiles":expanded.profiles.len(), "profile_ids":expanded.profiles.iter().filter(|p| p.automatic).map(|p| &p.id).collect::<Vec<_>>(), "issue":null}),
-                                );
-                                println!("{}", serde_json::json!({"discovery": reports}));
-                            }
-                            _ => {
-                                let previous = controller
-                                    .store
-                                    .observation_value("discovery:catalog")
-                                    .ok()
-                                    .flatten();
-                                record_telemetry(
-                                    &controller.store,
-                                    "discovery:catalog",
-                                    &failed_catalog(previous, chrono::Utc::now().timestamp()),
-                                );
-                            }
-                        }
-                    }
-                    if revalidation
-                        .as_ref()
-                        .is_some_and(tokio::task::JoinHandle::is_finished)
-                        && let Some(task) = revalidation.take()
-                    {
-                        match task.await {
-                            Ok(Ok((baseline, expanded, observations)))
-                                if baseline == serde_json::to_value(&config)? =>
-                            {
-                                let complete = observations
-                                    .iter()
-                                    .all(|o: &demand::Observation| o.snapshot.is_some());
-                                let reports = demand::apply(
-                                    &mut controller.store,
-                                    &expanded,
-                                    observations,
-                                    chrono::Utc::now().timestamp(),
-                                )?;
-                                println!(
-                                    "{}",
-                                    serde_json::json!({"admission_revalidation": reports})
-                                );
-                                next_revalidation = tokio::time::Instant::now()
-                                    + if complete {
-                                        Duration::ZERO
-                                    } else {
-                                        Duration::from_secs(30)
-                                    };
-                            }
-                            _ => {
-                                next_revalidation =
-                                    tokio::time::Instant::now() + Duration::from_secs(30);
-                            }
-                        }
-                    }
-                    if revalidation.is_none() && tokio::time::Instant::now() >= next_revalidation {
-                        let targets: Vec<String> = controller
-                            .store
-                            .all()?
-                            .into_iter()
-                            .filter(|l| l.needs_demand_revalidation(chrono::Utc::now().timestamp()))
-                            .map(|l| l.profile.id)
-                            .collect();
-                        if !targets.is_empty() {
-                            let source = controller.backend.clone();
-                            let inventory = config.clone();
-                            revalidation = Some(tokio::spawn(async move {
-                                let (expanded, observations) =
-                                    demand::revalidate(&inventory, &source, &targets).await?;
-                                Ok::<_, anyhow::Error>((
-                                    serde_json::to_value(&inventory)?,
-                                    expanded,
-                                    observations,
-                                ))
-                            }));
-                        }
-                    }
-                    if discovery.is_none() && tokio::time::Instant::now() >= next_discovery {
-                        let source = controller.backend.clone();
-                        let inventory = config.clone();
-                        discovery = Some(tokio::spawn(async move {
-                            let expanded = source.expand_config(&inventory).await?;
-                            let observations = demand::observe(&expanded, &source).await;
-                            Ok::<_, anyhow::Error>((
-                                serde_json::to_value(&inventory)?,
-                                expanded,
-                                observations,
-                            ))
-                        }));
-                        next_discovery = tokio::time::Instant::now()
-                            + Duration::from_secs(discovery_interval_secs);
-                    }
-                }
-                ensure!(
-                    config
-                        .profiles
-                        .iter()
-                        .all(|p| interval_secs <= u64::from(p.lifetime_secs) / 4),
-                    "poll interval must not exceed one quarter of any profile lifetime"
+            let lock = Store::controller_lock(&state)?;
+            run_controller_loop(
+                &cli.config,
+                &state,
+                lock,
+                boot_timeouts,
+                live,
+                interval_secs,
+                discover,
+                discovery_interval_secs,
+                shutdown_rx,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_controller_loop(
+    config_path: &std::path::Path,
+    state: &std::path::Path,
+    _lock: std::fs::File,
+    boot_timeouts: BootTimeouts,
+    live: bool,
+    interval_secs: u64,
+    discover: bool,
+    discovery_interval_secs: u64,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    ensure!(
+        live,
+        "external mutations are disabled; pass --live only for an approved pilot"
+    );
+    ensure!(
+        (1..=300).contains(&interval_secs),
+        "interval must be 1-300 seconds"
+    );
+    ensure!(
+        (30..=180).contains(&discovery_interval_secs),
+        "discovery interval must be 30-180 seconds"
+    );
+    let store = Store::open(state)?;
+    let wake = notify::WakeListener::bind(state);
+    let initial_config = match load(config_path)
+        .and_then(|c| runtime_inventory(c, &store, interval_secs))
+    {
+        Ok(config) => config,
+        Err(error) => {
+            let Some(saved) = store.observation_value("controller:last_valid_inventory")? else {
+                return Err(error);
+            };
+            let saved: Config = serde_json::from_value(saved)?;
+            runtime_inventory(saved, &store, interval_secs)?
+        }
+    };
+    ensure!(
+        initial_config
+            .profiles
+            .iter()
+            .all(|p| interval_secs <= u64::from(p.lifetime_secs) / 4),
+        "poll interval must not exceed one quarter of any profile lifetime"
+    );
+    let boot_timeouts = boot_timeouts.resolve(&initial_config)?;
+    let mut current_config = initial_config.clone();
+    let mut controller = Controller {
+        store,
+        backend: HttpBackend::configured(&initial_config)?,
+    };
+    let mut discovery = None;
+    let mut revalidation: Option<DiscoveryTask> = None;
+    let mut notifications: Option<NotificationTask> = None;
+    let mut next_notification = tokio::time::Instant::now();
+    let mut next_revalidation = tokio::time::Instant::now();
+    let mut next_discovery = tokio::time::Instant::now();
+    let mut monitoring: Option<MonitoringTask> = None;
+    let mut next_monitoring = tokio::time::Instant::now();
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        // A bad edit must not stop cleanup of existing leases. Keep the
+        // last accepted inventory until a safe replacement is available.
+        let candidate = load(config_path).and_then(|candidate| {
+            let candidate = runtime_inventory(candidate, &controller.store, interval_secs)?;
+            ensure!(
+                serde_json::to_value(&candidate.github_app)?
+                    == serde_json::to_value(&initial_config.github_app)?,
+                "GitHub App changes require a service restart"
+            );
+            Ok(candidate)
+        });
+        let admissions_enabled = candidate.is_ok();
+        match candidate {
+            Ok(candidate) => {
+                controller.store.observation(
+                    "controller:last_valid_inventory",
+                    &serde_json::to_value(&candidate)?,
+                )?;
+                current_config = candidate;
+                record_telemetry(
+                    &controller.store,
+                    "discovery:configuration",
+                    &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":null}),
                 );
-                let before = controller.store.standalone_work()?;
-                // Finish the in-flight operation before releasing the controller lock.
-                controller
-                    .reconcile(
-                        &config,
-                        chrono::Utc::now().timestamp(),
-                        admissions_enabled,
-                        &boot_timeouts,
-                    )
-                    .await?;
-                if controller.store.observation("monitor:controller", &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"admissions_enabled":admissions_enabled,"discover":discover,"interval_secs":interval_secs})).is_err() {
-                    eprintln!("monitor_heartbeat_write_failed");
-                }
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                let settled = controller.store.standalone_work()?;
-                let ticked = tokio::time::Instant::now();
-                while ticked.elapsed() < Duration::from_secs(interval_secs) {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {},
-                        _ = shutdown_rx.changed() => break,
-                    }
-                    let current = controller.store.standalone_work()?;
-                    if husker_fleet::controller::tick_due(
-                        &before,
-                        &settled,
-                        &current,
-                        ticked.elapsed(),
-                    ) {
-                        break;
-                    }
-                }
             }
-            if let Some(task) = notifications {
-                task.abort();
-            }
-            if let Some(task) = revalidation {
-                task.abort();
-            }
-            if let Some(task) = discovery {
-                task.abort();
-            }
-            if let Some(task) = monitoring {
-                task.abort();
+            Err(_) => {
+                record_telemetry(
+                    &controller.store,
+                    "discovery:configuration",
+                    &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":"configuration_rejected_using_last_valid_inventory"}),
+                );
             }
         }
+        let config = current_config.clone();
+        if monitoring
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+            && let Some(task) = monitoring.take()
+            && let Ok((baseline, observations)) = task.await
+            && baseline == serde_json::to_value(&config)?
+        {
+            for (host, observation) in observations {
+                if controller
+                    .store
+                    .observation(&format!("monitor:host:{host}"), &observation)
+                    .is_err()
+                {
+                    eprintln!("monitor_observation_write_failed");
+                }
+            }
+        }
+        if monitoring.is_none() && tokio::time::Instant::now() >= next_monitoring {
+            let source = controller.backend.clone();
+            let inventory = config.clone();
+            let baseline = serde_json::to_value(&inventory)?;
+            monitoring = Some(tokio::spawn(async move {
+                use futures_util::{StreamExt, stream};
+                let observations = stream::iter(inventory.hosts)
+                    .map(|host| {
+                        let source = source.clone();
+                        async move {
+                            let observed_at = chrono::Utc::now().timestamp();
+                            let reachable =
+                                tokio::time::timeout(Duration::from_secs(12), source.host_health(&host))
+                                    .await
+                                    .is_ok_and(|r| r.is_ok());
+                            (
+                                host.id,
+                                serde_json::json!({"observed_at":observed_at,"reachable":reachable}),
+                            )
+                        }
+                    })
+                    .buffer_unordered(8)
+                    .collect()
+                    .await;
+                (baseline, observations)
+            }));
+            next_monitoring = tokio::time::Instant::now() + Duration::from_secs(30);
+        }
+        if discover && admissions_enabled {
+            if notifications
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+                && let Some(task) = notifications.take()
+            {
+                match task.await {
+                    Ok(Ok((baseline, expanded, observations, hints)))
+                        if baseline == serde_json::to_value(&config)? =>
+                    {
+                        let failed = observations.iter().any(|o| o.snapshot.is_none());
+                        let reports = demand::apply_notification_refresh(
+                            &mut controller.store,
+                            &expanded,
+                            observations,
+                            &hints,
+                            chrono::Utc::now().timestamp(),
+                        )?;
+                        record_telemetry(
+                            &controller.store,
+                            "discovery:webhook",
+                            &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":if failed {Some("notification_refresh_failed")} else {None}}),
+                        );
+                        println!("{}", serde_json::json!({"notification_discovery":reports}));
+                    }
+                    _ => record_telemetry(
+                        &controller.store,
+                        "discovery:webhook",
+                        &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"issue":"notification_refresh_failed"}),
+                    ),
+                }
+            }
+            if notifications.is_none() && tokio::time::Instant::now() >= next_notification {
+                let hints = controller.store.webhook_hints()?;
+                if !hints.is_empty() {
+                    let source = controller.backend.clone();
+                    let inventory = config.clone();
+                    notifications = Some(tokio::spawn(async move {
+                        let (expanded, observations) =
+                            demand::notification_refresh(&inventory, &source, &hints).await?;
+                        Ok((
+                            serde_json::to_value(&inventory)?,
+                            expanded,
+                            observations,
+                            hints,
+                        ))
+                    }));
+                    next_notification = tokio::time::Instant::now() + Duration::from_secs(10);
+                }
+            }
+            if discovery
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+                && let Some(task) = discovery.take()
+            {
+                match task.await {
+                    Ok(Ok((baseline, expanded, observations)))
+                        if baseline == serde_json::to_value(&config)? =>
+                    {
+                        let reports = demand::apply(
+                            &mut controller.store,
+                            &expanded,
+                            observations,
+                            chrono::Utc::now().timestamp(),
+                        )?;
+                        record_telemetry(
+                            &controller.store,
+                            "discovery:catalog",
+                            &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(), "profiles":expanded.profiles.len(), "profile_ids":expanded.profiles.iter().filter(|p| p.automatic).map(|p| &p.id).collect::<Vec<_>>(), "issue":null}),
+                        );
+                        println!("{}", serde_json::json!({"discovery": reports}));
+                    }
+                    _ => {
+                        let previous = controller
+                            .store
+                            .observation_value("discovery:catalog")
+                            .ok()
+                            .flatten();
+                        record_telemetry(
+                            &controller.store,
+                            "discovery:catalog",
+                            &failed_catalog(previous, chrono::Utc::now().timestamp()),
+                        );
+                    }
+                }
+            }
+            if revalidation
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+                && let Some(task) = revalidation.take()
+            {
+                match task.await {
+                    Ok(Ok((baseline, expanded, observations)))
+                        if baseline == serde_json::to_value(&config)? =>
+                    {
+                        let complete = observations
+                            .iter()
+                            .all(|o: &demand::Observation| o.snapshot.is_some());
+                        let reports = demand::apply(
+                            &mut controller.store,
+                            &expanded,
+                            observations,
+                            chrono::Utc::now().timestamp(),
+                        )?;
+                        println!("{}", serde_json::json!({"admission_revalidation": reports}));
+                        next_revalidation = tokio::time::Instant::now()
+                            + if complete {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_secs(30)
+                            };
+                    }
+                    _ => {
+                        next_revalidation = tokio::time::Instant::now() + Duration::from_secs(30);
+                    }
+                }
+            }
+            if revalidation.is_none() && tokio::time::Instant::now() >= next_revalidation {
+                let targets: Vec<String> = controller
+                    .store
+                    .all()?
+                    .into_iter()
+                    .filter(|l| l.needs_demand_revalidation(chrono::Utc::now().timestamp()))
+                    .map(|l| l.profile.id)
+                    .collect();
+                if !targets.is_empty() {
+                    let source = controller.backend.clone();
+                    let inventory = config.clone();
+                    revalidation = Some(tokio::spawn(async move {
+                        let (expanded, observations) =
+                            demand::revalidate(&inventory, &source, &targets).await?;
+                        Ok::<_, anyhow::Error>((
+                            serde_json::to_value(&inventory)?,
+                            expanded,
+                            observations,
+                        ))
+                    }));
+                }
+            }
+            if discovery.is_none() && tokio::time::Instant::now() >= next_discovery {
+                let source = controller.backend.clone();
+                let inventory = config.clone();
+                discovery = Some(tokio::spawn(async move {
+                    let expanded = source.expand_config(&inventory).await?;
+                    let observations = demand::observe(&expanded, &source).await;
+                    Ok::<_, anyhow::Error>((
+                        serde_json::to_value(&inventory)?,
+                        expanded,
+                        observations,
+                    ))
+                }));
+                next_discovery =
+                    tokio::time::Instant::now() + Duration::from_secs(discovery_interval_secs);
+            }
+        }
+        ensure!(
+            config
+                .profiles
+                .iter()
+                .all(|p| interval_secs <= u64::from(p.lifetime_secs) / 4),
+            "poll interval must not exceed one quarter of any profile lifetime"
+        );
+        let before = controller.store.standalone_work()?;
+        // Finish the in-flight operation before releasing the controller lock.
+        controller
+            .reconcile(
+                &config,
+                chrono::Utc::now().timestamp(),
+                admissions_enabled,
+                &boot_timeouts,
+            )
+            .await?;
+        if controller
+            .store
+            .observation(
+                "monitor:controller",
+                &serde_json::json!({"observed_at":chrono::Utc::now().timestamp(),"admissions_enabled":admissions_enabled,"discover":discover,"interval_secs":interval_secs}),
+            )
+            .is_err()
+        {
+            eprintln!("monitor_heartbeat_write_failed");
+        }
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let settled = controller.store.standalone_work()?;
+        let ticked = tokio::time::Instant::now();
+        while ticked.elapsed() < Duration::from_secs(interval_secs) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                _ = wake.notified() => break,
+                _ = shutdown_rx.changed() => break,
+            }
+            let current = controller.store.standalone_work()?;
+            if husker_fleet::controller::tick_due(&before, &settled, &current, ticked.elapsed()) {
+                break;
+            }
+        }
+    }
+    if let Some(task) = notifications {
+        task.abort();
+    }
+    if let Some(task) = revalidation {
+        task.abort();
+    }
+    if let Some(task) = discovery {
+        task.abort();
+    }
+    if let Some(task) = monitoring {
+        task.abort();
     }
     Ok(())
 }

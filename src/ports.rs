@@ -31,6 +31,24 @@ impl std::fmt::Display for RemoteFailure {
 }
 impl std::error::Error for RemoteFailure {}
 
+/// Marks a failure coming from an external CI provider (GitHub / Gitea) rather
+/// than the virtualization host, so provider outages never trip host circuit breakers.
+/// Preserves the wrapped error's exact message as its `Display` output.
+#[derive(Clone, Debug)]
+pub struct ProviderFailure(pub String);
+impl ProviderFailure {
+    pub fn wrap(error: anyhow::Error) -> anyhow::Error {
+        let message = error.to_string();
+        error.context(Self(message))
+    }
+}
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ProviderFailure {}
+
 /// A provisioning failure whose cause the lease's owner can act on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unprovisioned {
@@ -802,11 +820,15 @@ impl Backend for HttpBackend {
             return Ok(());
         }
         if l.profile.gitea.is_some() {
-            let repository = self.gitea_repository(&l.profile).await?;
-            ensure!(
-                repository.private && repository.actions_ready(),
-                "Gitea requires an active private repository"
-            );
+            let repository = self
+                .gitea_repository(&l.profile)
+                .await
+                .map_err(ProviderFailure::wrap)?;
+            if !(repository.private && repository.actions_ready()) {
+                return Err(ProviderFailure::wrap(anyhow::anyhow!(
+                    "Gitea requires an active private repository"
+                )));
+            }
             return Ok(());
         }
         #[derive(Deserialize)]
@@ -822,12 +844,15 @@ impl Backend for HttpBackend {
                 None,
                 false,
             )
-            .await?
-            .context("empty repository metadata")?;
-        ensure!(
-            repository.private,
-            "initial pilot requires a private trusted repository"
-        );
+            .await
+            .map_err(ProviderFailure::wrap)?
+            .context("empty repository metadata")
+            .map_err(ProviderFailure::wrap)?;
+        if !repository.private {
+            return Err(ProviderFailure::wrap(anyhow::anyhow!(
+                "initial pilot requires a private trusted repository"
+            )));
+        }
         Ok(())
     }
 
@@ -845,7 +870,7 @@ impl Backend for HttpBackend {
 
     async fn jit(&self, l: &Lease) -> Result<Jit> {
         if l.profile.gitea.is_some() {
-            return self.gitea_register(l).await;
+            return self.gitea_register(l).await.map_err(ProviderFailure::wrap);
         }
         self.request(
             Method::POST,
@@ -858,8 +883,10 @@ impl Backend for HttpBackend {
             })),
             false,
         )
-        .await?
+        .await
+        .map_err(ProviderFailure::wrap)?
         .context("empty JIT response")
+        .map_err(ProviderFailure::wrap)
     }
 
     async fn launch(&self, l: &Lease, jit: &str) -> Result<Session> {

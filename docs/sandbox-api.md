@@ -54,6 +54,14 @@ max_sandboxes = 4
 - With `renew_secs`, a sandbox also ends when its client has not renewed it
   for that many seconds, so an abandoned sandbox frees its capacity long
   before the lifetime. Renewing never extends the lifetime.
+- With `warm_pool` (requires `lifetime_secs >= 300`), the controller keeps up to
+  that many pre-booted, preflight-verified standby VMs ready so incoming
+  `POST /v1/sandboxes` requests claim an already-ready guest immediately. A
+  claimed warm VM is guaranteed to have at least half of `lifetime_secs`
+  (minimum 120 seconds) remaining; older warm VMs are rotated out and never
+  handed to clients. Real demand preempts idle warm VMs when capacity is tight.
+- `priority` (`0..=100`, default `50`) orders queued admission alongside per-client
+  fair share.
 - `max_sandboxes` bounds the queued and live sandboxes one client may hold.
 - A profile sets `egress_https` or `public_egress_deny`, not both. With
   `public_egress_deny`, the host must confirm the exact exclusions before the
@@ -113,6 +121,7 @@ JSON. A client sees only its own sandboxes; another client's ID answers
 | `POST /v1/sandboxes` `{"profile", "key"}` | Queue a sandbox. Repeating a key returns the same sandbox. |
 | `GET /v1/sandboxes` | The client's queued and live sandboxes. |
 | `GET /v1/sandboxes/{id}` | One sandbox, see below. |
+| `GET /v1/sandboxes/{id}/events` | Server-Sent Events (`text/event-stream`) pushing sandbox state transitions until `ready`, `ending`, or `ended`. |
 | `DELETE /v1/sandboxes/{id}` | Release it. The controller destroys the guest within about a second. |
 | `POST /v1/sandboxes/{id}/renew` | Say the sandbox is still in use. With `renew_secs` it then lasts that long again, up to its lifetime; without, nothing changes. |
 | `POST /v1/sandboxes/{id}/exec` `{"command", "key"?, "working_dir"?, "env"?, "timeout_secs"?}` | Start a command as `runner_user`. Returns its `id`. Repeating a `key` starts nothing new. |
@@ -249,7 +258,9 @@ error as the command produces it and reconnects when a stream ends.
 | the command's own | The command ran to its end. |
 | 124 | The command ended without an exit code: timed out or cancelled. |
 | 125 | Fleet could not start or follow it. |
-| 130 | Interrupted; the command was cancelled too. |
+| 129 | Hangup (`SIGHUP`, `run`); the command was cancelled and non-kept sandbox released. |
+| 130 | Interrupted (`SIGINT`); the command was cancelled (and non-kept `run` sandbox released). |
+| 143 | Terminated (`SIGTERM`, `run`); the command was cancelled and non-kept sandbox released. |
 
 When the host kept less output than the command wrote, the last line on
 standard error is `{"warning": "output_truncated"}`.

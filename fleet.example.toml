@@ -58,6 +58,8 @@ image_marker = "fleet-linux-v1"
 # memory_mib = 1024
 # lifetime_secs = 3600
 # renew_secs = 300
+# warm_pool = 1        # Keep N pre-booted standby VMs ready (requires lifetime_secs >= 300)
+# priority = 80        # Scheduling priority 0..=100 (default 50; higher placed first)
 # runner_user = "agent"
 # image_marker = "fleet-sandbox-v1"
 # egress_https = ["api.example.com"]
