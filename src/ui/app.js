@@ -49,6 +49,17 @@
     return `${r}s`;
   }
 
+  function fmtMem(usedMib, totalMib) {
+    if (totalMib >= 1024) {
+      const fmtG = (mib) => {
+        const g = mib / 1024;
+        return Number.isInteger(g) ? String(g) : g.toFixed(1).replace(/\.0$/, "");
+      };
+      return `${fmtG(usedMib)}/${fmtG(totalMib)} GiB`;
+    }
+    return `${usedMib}/${totalMib} MiB`;
+  }
+
   function leaseKind(l) {
     if (l.key && l.key.startsWith("warm:")) return "warm";
     if (l.profile && l.profile.sandbox) return "sandbox";
@@ -162,12 +173,13 @@
             }
           }
 
-          const bar = (label, used, total, unit = "") => {
+          const bar = (label, used, total, valueText) => {
             const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
             const cls = pct >= 90 ? "is-high" : pct >= 70 ? "is-warn" : "";
+            const shown = valueText || `${used}/${total}`;
             return `
               <div class="bar-cell">
-                <div class="bar-top"><span>${label}</span><strong>${used}/${total}${unit}</strong></div>
+                <div class="bar-top"><span>${label}</span><strong>${shown}</strong></div>
                 <div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
               </div>`;
           };
@@ -183,7 +195,7 @@
                   <span class="host-name">${esc(h.host)}</span>
                   <span class="host-platform">${esc(platform)}</span>
                 </div>
-                <div style="display:flex;align-items:center;gap:8px;">
+                <div class="host-controls">
                   ${statusBadge}
                   ${actionBtn}
                 </div>
@@ -192,7 +204,7 @@
               <div class="host-bars">
                 ${bar("Slots", h.slots_used, h.slots_total)}
                 ${bar("vCPU", h.cpus_used, h.cpus_total)}
-                ${bar("Memory", h.memory_mib_used, h.memory_mib_total, " MiB")}
+                ${bar("Memory", h.memory_mib_used, h.memory_mib_total, fmtMem(h.memory_mib_used, h.memory_mib_total))}
               </div>
             </article>`;
         }).join("");
@@ -328,15 +340,15 @@
 
       return `
         <tr data-inspect-lease="${esc(l.id)}">
-          <td class="mono">${esc(l.id.slice(0, 8))}</td>
-          <td>${kindBadge}</td>
-          <td><strong>${esc(l.profile.id)}</strong></td>
-          <td class="mono">${esc(l.host ? l.host.id : "-")}</td>
-          <td>${phaseBadge(l.phase, l.cancelled)}</td>
-          <td class="mono">${esc(l.profile.priority ?? 50)}</td>
-          <td class="mono">${esc(ttl)}</td>
-          <td>${esc(detail)}</td>
-          <td class="col-actions">${cancelBtn}</td>
+          <td class="mono col-nowrap">${esc(l.id.slice(0, 8))}</td>
+          <td class="col-nowrap">${kindBadge}</td>
+          <td class="col-nowrap"><strong>${esc(l.profile.id)}</strong></td>
+          <td class="mono col-nowrap">${esc(l.host ? l.host.id : "-")}</td>
+          <td class="col-nowrap">${phaseBadge(l.phase, l.cancelled)}</td>
+          <td class="mono col-num">${esc(l.profile.priority ?? 50)}</td>
+          <td class="mono col-num">${esc(ttl)}</td>
+          <td class="col-detail" title="${esc(detail)}">${esc(detail)}</td>
+          <td class="col-actions col-nowrap">${cancelBtn}</td>
         </tr>`;
     }).join("");
   }
@@ -348,17 +360,23 @@
       ? "All operational checks passing"
       : `${r.alerts.length} active alert${r.alerts.length === 1 ? "" : "s"}`;
 
+    const leaseIds = new Set((snap.leases || []).map((l) => l.id));
     if (r.alerts.length === 0) {
       panel.innerHTML = `<div class="empty-state"><strong>No active operational alerts</strong>Controller heartbeat, host reachability, cleanup pipelines and queues are clear.</div>`;
     } else {
-      panel.innerHTML = r.alerts.map((a) => `
-        <div class="alert-row">
+      panel.innerHTML = r.alerts.map((a) => {
+        const inspectAttr = leaseIds.has(a.target) ? ` data-inspect-lease="${esc(a.target)}"` : "";
+        const clickCls = inspectAttr ? " is-clickable" : "";
+        const hint = inspectAttr ? " · click to inspect" : "";
+        return `
+        <div class="alert-row${clickCls}"${inspectAttr}>
           <div>
             <div class="alert-code">${esc(a.code)}</div>
-            <div class="alert-target">target: ${esc(a.target)}</div>
+            <div class="alert-target">target: ${esc(a.target)}${hint}</div>
           </div>
           <span class="badge badge-err">Active</span>
-        </div>`).join("");
+        </div>`;
+      }).join("");
     }
 
     const tbody = $("#timings-tbody");
@@ -366,11 +384,23 @@
     tbody.innerHTML = entries.map(([stage, t]) => `
       <tr>
         <td class="mono">${esc(stage)}</td>
-        <td>${t.count}</td>
-        <td class="mono">${t.count ? fmtDur(t.p50_seconds) : "-"}</td>
-        <td class="mono">${t.count ? fmtDur(t.p95_seconds) : "-"}</td>
-        <td class="mono">${t.count ? fmtDur(t.max_seconds) : "-"}</td>
+        <td class="mono col-num">${t.count}</td>
+        <td class="mono col-num">${t.count ? fmtDur(t.p50_seconds) : "-"}</td>
+        <td class="mono col-num">${t.count ? fmtDur(t.p95_seconds) : "-"}</td>
+        <td class="mono col-num">${t.count ? fmtDur(t.max_seconds) : "-"}</td>
       </tr>`).join("");
+  }
+
+  function formatMetricsHtml(text) {
+    if (!text) return `<span class="m-comment">(no matching metric lines)</span>`;
+    return text.split("\n").map((line) => {
+      if (line.startsWith("#")) {
+        return `<span class="m-comment">${esc(line)}</span>`;
+      }
+      const m = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?(\s+)(.+)$/);
+      if (!m) return esc(line);
+      return `<span class="m-name">${esc(m[1])}</span>${m[2] ? `<span class="m-labels">${esc(m[2])}</span>` : ""}${m[3]}<span class="m-val">${esc(m[4])}</span>`;
+    }).join("\n");
   }
 
   function renderMetrics() {
@@ -379,7 +409,7 @@
     const filtered = q
       ? text.split("\n").filter((line) => line.toLowerCase().includes(q)).join("\n")
       : text;
-    $("#metrics-pre").textContent = filtered || "(no matching metric lines)";
+    $("#metrics-pre").innerHTML = formatMetricsHtml(filtered);
   }
 
   function drawerFields(lease) {
@@ -409,6 +439,7 @@
       return;
     }
     $("#drawer-title").textContent = `${lease.profile.id} (${leaseKind(lease)})`;
+    $("#drawer-phase").innerHTML = phaseBadge(lease.phase, lease.cancelled);
     $("#drawer-id").textContent = lease.id;
     const fields = drawerFields(lease);
     const canCancel = lease.phase !== "finished" && !lease.cancelled;
@@ -441,12 +472,16 @@
       </details>`;
     $("#lease-drawer").classList.add("is-open");
     $("#lease-drawer").setAttribute("aria-hidden", "false");
+    $("#drawer-backdrop")?.classList.add("is-open");
+    $("#drawer-backdrop")?.setAttribute("aria-hidden", "false");
   }
 
   function closeDrawer() {
     state.selectedLeaseId = null;
     $("#lease-drawer").classList.remove("is-open");
     $("#lease-drawer").setAttribute("aria-hidden", "true");
+    $("#drawer-backdrop")?.classList.remove("is-open");
+    $("#drawer-backdrop")?.setAttribute("aria-hidden", "true");
   }
 
   function renderAll() {
@@ -640,6 +675,7 @@
   });
 
   $("#drawer-close").addEventListener("click", closeDrawer);
+  $("#drawer-backdrop")?.addEventListener("click", closeDrawer);
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeDrawer();
