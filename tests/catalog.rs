@@ -134,3 +134,147 @@ async fn discovers_all_platforms_for_52_private_repositories_with_platform_speci
     assert!(first.iter().any(|p| p.id == "discovered-1-linux-arm64"));
     task.abort();
 }
+
+/// Two repositories and a GitHub App inventory with several Linux templates.
+async fn expand_with(configure: impl FnOnce(&mut Config)) -> (Config, anyhow::Result<Config>) {
+    let router = Router::new()
+        .fallback(|State(value): State<Value>| async move { Json(value) })
+        .with_state(json!({"total_count":2,"repositories":[
+            repo(1, "one", true, false, "example"),
+            repo(2, "two", true, false, "example"),
+        ]}));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let backend = HttpBackend::with_secret_source(&origin, |_| Ok("dummy".into())).unwrap();
+    let mut config: Config =
+        toml::from_str(include_str!("../deploy/fleet.app.example.toml")).unwrap();
+    let mut dependencies = config.profiles[0].clone();
+    dependencies.id = "dependencies".into();
+    dependencies.labels = vec!["fleet-linux-dependencies".into()];
+    dependencies.public_egress_deny = Some(vec!["192.0.2.1".parse().unwrap()]);
+    config.profiles.push(dependencies);
+    config
+        .repository_discovery
+        .as_mut()
+        .unwrap()
+        .additional_templates = vec!["dependencies".into()];
+    configure(&mut config);
+    let expanded = match config.validate() {
+        Ok(()) => backend.expand_config(&config).await,
+        Err(error) => Err(error),
+    };
+    task.abort();
+    (config, expanded)
+}
+
+fn ids(config: &Config) -> Vec<&str> {
+    config.profiles.iter().map(|p| p.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn several_templates_can_share_a_guest_platform() {
+    let (_, expanded) = expand_with(|_| {}).await;
+    let expanded = expanded.unwrap();
+    assert_eq!(
+        ids(&expanded),
+        [
+            "discovered-1",
+            "discovered-1-dependencies",
+            "discovered-2",
+            "discovered-2-dependencies",
+        ]
+    );
+    let dependencies = &expanded.profiles[1];
+    assert_eq!(dependencies.repository, "example/one");
+    assert_eq!(dependencies.labels, ["fleet-linux-dependencies"]);
+    assert!(dependencies.public_egress_deny.is_some());
+    assert!(expanded.profiles[0].public_egress_deny.is_none());
+}
+
+#[tokio::test]
+async fn an_explicit_profile_replaces_only_the_templates_whose_label_it_shares() {
+    let (_, expanded) = expand_with(|c| {
+        let mut larger = c.profiles[1].clone();
+        larger.id = "one-dependencies".into();
+        larger.repository = "example/one".into();
+        // GitHub compares runner labels without regard to case.
+        larger.labels = vec!["fleet-Linux-Dependencies".into()];
+        larger.memory_mib = 1024;
+        let mut unrelated = c.profiles[0].clone();
+        unrelated.id = "two-smoke".into();
+        unrelated.repository = "example/two".into();
+        unrelated.labels = vec!["fleet-smoke".into()];
+        c.profiles.extend([larger, unrelated]);
+    })
+    .await;
+    assert_eq!(
+        ids(&expanded.unwrap()),
+        [
+            "one-dependencies",
+            "two-smoke",
+            "discovered-1",
+            "discovered-2",
+            "discovered-2-dependencies",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_discovery_templates_are_rejected() {
+    let rejection = |(_, expanded): (Config, anyhow::Result<Config>)| {
+        expanded.err().expect("must be rejected").to_string()
+    };
+    let shared = expand_with(|c| c.profiles[1].labels.push("FLEET-LINUX".into())).await;
+    assert!(rejection(shared).contains("must not share a label"));
+
+    let rename = |c: &mut Config, id: String| {
+        c.profiles[1].id = id.clone();
+        c.repository_discovery
+            .as_mut()
+            .unwrap()
+            .additional_templates = vec![id];
+    };
+    assert!(expand_with(|c| rename(c, "a".repeat(40))).await.1.is_ok());
+    let long = expand_with(|c| rename(c, "a".repeat(41))).await;
+    assert!(rejection(long).contains("at most 40 characters"));
+
+    // `linux-arm64` is also the suffix of the first ARM64 Linux template.
+    let collision = expand_with(|c| {
+        rename(c, "linux-arm64".into());
+        let mut host = c.hosts[0].clone();
+        host.id = "arm".into();
+        host.url = "http://127.0.0.1:7778".into();
+        host.architecture = husker_fleet::config::Architecture::Arm64;
+        c.hosts.push(host);
+        let mut arm = c.profiles[0].clone();
+        arm.id = "arm".into();
+        arm.architecture = husker_fleet::config::Architecture::Arm64;
+        arm.hosts = vec!["arm".into()];
+        arm.labels = vec!["fleet-linux-arm64".into()];
+        c.profiles.push(arm);
+        c.repository_discovery
+            .as_mut()
+            .unwrap()
+            .additional_templates
+            .push("arm".into());
+    })
+    .await;
+    assert!(rejection(collision).contains("need distinct IDs"));
+
+    let seven = expand_with(|c| {
+        for index in 0..5 {
+            let mut extra = c.profiles[1].clone();
+            extra.id = format!("extra-{index}");
+            extra.labels = vec![format!("fleet-extra-{index}")];
+            c.repository_discovery
+                .as_mut()
+                .unwrap()
+                .additional_templates
+                .push(extra.id.clone());
+            c.profiles.push(extra);
+        }
+    })
+    .await;
+    assert!(rejection(seven).contains("at most 6"));
+}

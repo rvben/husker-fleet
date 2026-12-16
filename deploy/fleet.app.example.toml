@@ -6,6 +6,9 @@ private_key_file = "/run/credentials/runner-fleet.service/github-app-key.pem"
 
 [repository_discovery]
 owner = "example"
+# Every private repository of the owner gets each template. Up to five
+# `additional_templates` can add platforms, or guests with another label.
+# An explicit profile for a repository replaces a template it shares a label with.
 template = "private-linux"
 
 [[hosts]]

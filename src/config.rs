@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -43,6 +43,17 @@ pub struct RepositoryDiscovery {
     pub template: String,
     #[serde(default)]
     pub additional_templates: Vec<String>,
+}
+
+const MAX_DISCOVERY_TEMPLATES: usize = 6;
+/// A hyphen and 40 characters, so that `discovered-{repository ID}{suffix}`
+/// stays within the profile ID limit for every possible repository ID.
+const MAX_DISCOVERY_SUFFIX: usize = 41;
+
+impl RepositoryDiscovery {
+    fn template_ids(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.template).chain(&self.additional_templates)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -270,6 +281,17 @@ impl Profile {
         self.direct || self.sandbox
     }
 
+    /// Whether a job could be routed to either profile: the guest platform is
+    /// the same and at least one runner label is shared.
+    pub(crate) fn serves_same_jobs(&self, other: &Self) -> bool {
+        self.os == other.os
+            && self.architecture == other.architecture
+            && self
+                .labels
+                .iter()
+                .any(|label| other.labels.iter().any(|l| l.eq_ignore_ascii_case(label)))
+    }
+
     /// Whether two profiles launch identical guest VMs (ignoring scheduling and
     /// operational metadata such as `warm_pool`, `priority`, `renew_secs`,
     /// `labels`, and host list order).
@@ -374,10 +396,52 @@ pub fn worker_endpoint(origin: &str, token_env: &str) -> Result<reqwest::Url> {
 }
 
 impl Config {
+    /// Discovery templates in configured order, each with the suffix that
+    /// separates its generated profile IDs. The first template has none, the
+    /// first one on another guest platform is named after that platform, and
+    /// any further template on a platform is named after its own ID.
+    pub(crate) fn discovery_templates(&self) -> Result<Vec<(&Profile, String)>> {
+        let Some(discovery) = &self.repository_discovery else {
+            return Ok(Vec::new());
+        };
+        let mut platforms = HashSet::new();
+        discovery
+            .template_ids()
+            .enumerate()
+            .map(|(index, id)| {
+                let template = self
+                    .profiles
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .context("repository discovery template missing")?;
+                let first_on_platform = platforms.insert((template.os, template.architecture));
+                let suffix = if index == 0 {
+                    String::new()
+                } else if first_on_platform {
+                    format!(
+                        "-{}-{}",
+                        match template.os {
+                            GuestOs::Macos => "macos",
+                            GuestOs::Linux => "linux",
+                            GuestOs::Windows => "windows",
+                        },
+                        match template.architecture {
+                            Architecture::Arm64 => "arm64",
+                            Architecture::X64 => "x64",
+                        }
+                    )
+                } else {
+                    format!("-{id}")
+                };
+                Ok((template, suffix))
+            })
+            .collect()
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.profiles.iter().filter(|p| p.automatic).count() <= 256,
-            "at most 256 automatic profiles are supported per controller"
+            self.profiles.iter().filter(|p| p.automatic).count() <= 512,
+            "at most 512 automatic profiles are supported per controller"
         );
         ensure!(
             self.profiles
@@ -398,33 +462,33 @@ impl Config {
             );
         }
         if let Some(discovery) = &self.repository_discovery {
-            let templates: Vec<_> = std::iter::once(&discovery.template)
-                .chain(&discovery.additional_templates)
-                .collect();
+            let templates: Vec<_> = discovery.template_ids().collect();
             ensure!(
                 identifier(&discovery.owner)
-                    && templates.len() <= 3
+                    && templates.len() <= MAX_DISCOVERY_TEMPLATES
                     && templates.iter().collect::<HashSet<_>>().len() == templates.len()
                     && templates.iter().all(|id| self
                         .profiles
                         .iter()
                         .any(|p| &p.id == *id && p.automatic && p.gitea.is_none())),
-                "repository discovery requires an automatic template profile and valid owner"
+                "repository discovery requires a valid owner and at most 6 distinct automatic GitHub template profiles"
             );
-            let platforms: HashSet<_> = templates
-                .iter()
-                .map(|id| {
-                    let p = self
-                        .profiles
+            let templates = self.discovery_templates()?;
+            for (index, (template, _)) in templates.iter().enumerate() {
+                ensure!(
+                    templates[..index]
                         .iter()
-                        .find(|p| &p.id == *id)
-                        .expect("template checked above");
-                    (p.os, p.architecture)
-                })
-                .collect();
+                        .all(|(earlier, _)| !earlier.serves_same_jobs(template)),
+                    "discovery templates for the same guest platform must not share a label"
+                );
+            }
+            let suffixes: HashSet<_> = templates.iter().map(|(_, suffix)| suffix).collect();
             ensure!(
-                platforms.len() == templates.len(),
-                "discovery templates must use distinct guest platforms"
+                suffixes.len() == templates.len()
+                    && templates
+                        .iter()
+                        .all(|(_, suffix)| suffix.len() <= MAX_DISCOVERY_SUFFIX),
+                "additional discovery templates for a repeated guest platform need distinct IDs of at most 40 characters"
             );
             ensure!(
                 self.github_app.is_some(),

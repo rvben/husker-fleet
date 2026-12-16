@@ -250,26 +250,17 @@ impl HttpBackend {
         let Some(discovery) = &config.repository_discovery else {
             return Ok(config.clone());
         };
-        let template = config
-            .profiles
-            .iter()
-            .find(|p| p.id == discovery.template)
-            .context("repository discovery template missing")?;
-        let templates: Vec<_> = std::iter::once(&discovery.template)
-            .chain(&discovery.additional_templates)
-            .map(|id| {
-                config
-                    .profiles
-                    .iter()
-                    .find(|p| &p.id == id)
-                    .context("repository discovery template missing")
-            })
-            .collect::<Result<_>>()?;
+        let templates = config.discovery_templates()?;
+        let credential = &templates
+            .first()
+            .context("repository discovery template missing")?
+            .0
+            .github_token_env;
         let mut expanded = config.clone();
         expanded.repository_discovery = None;
         expanded
             .profiles
-            .retain(|p| !templates.iter().any(|t| t.id == p.id));
+            .retain(|p| !templates.iter().any(|(t, _)| t.id == p.id));
         let mut seen = std::collections::HashSet::new();
         let mut count = 0usize;
         for page in 1..=20 {
@@ -277,7 +268,7 @@ impl HttpBackend {
                 .request(
                     Method::GET,
                     &self.github_origin,
-                    &template.github_token_env,
+                    credential,
                     &format!("/installation/repositories?per_page=100&page={page}"),
                     None,
                     false,
@@ -310,33 +301,16 @@ impl HttpBackend {
                 let name = repo["full_name"]
                     .as_str()
                     .context("missing repository name")?;
-                for (index, template) in templates.iter().enumerate() {
+                for (template, suffix) in &templates {
                     if expanded.profiles.iter().any(|p| {
                         p.gitea.is_none()
                             && p.repository.eq_ignore_ascii_case(name)
-                            && p.os == template.os
-                            && p.architecture == template.architecture
+                            && p.serves_same_jobs(template)
                     }) {
                         continue;
                     }
                     let mut profile = (*template).clone();
-                    profile.id = if index == 0 {
-                        format!("discovered-{id}")
-                    } else {
-                        format!(
-                            "discovered-{id}-{}-{}",
-                            match profile.os {
-                                GuestOs::Macos => "macos",
-                                GuestOs::Linux => "linux",
-                                GuestOs::Windows => "windows",
-                            },
-                            if profile.architecture == Architecture::Arm64 {
-                                "arm64"
-                            } else {
-                                "x64"
-                            }
-                        )
-                    };
+                    profile.id = format!("discovered-{id}{suffix}");
                     profile.repository = name.into();
                     expanded.profiles.push(profile);
                 }
