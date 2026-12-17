@@ -67,6 +67,10 @@ image_marker = "fleet-linux-v1"
 # memory_mib = 1024
 # lifetime_secs = 3600
 # renew_secs = 300
+# Digest-pinned boot bundles replace rootfs/kernel/initrd (mutually exclusive):
+# image = "oci://registry.example/fleet/agent-box@sha256:0000...0000"
+# image_trust = "production"   # Worker trust policy required before create.
+# image_pull_timeout_secs = 300  # Optional pull/policy wait budget (30..=3600).
 # capabilities = ["rust"]  # Only declare features verified in the image.
 # warm_pool = 1        # Keep N pre-booted standby VMs ready (requires lifetime_secs >= 300)
 # adaptive_warm_pool = true  # Use warm_pool as a cap and scale to zero when idle

@@ -247,6 +247,15 @@ pub struct Profile {
     /// Prefer hosts without another active lease of the same owner key.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spread: bool,
+    /// Digest-pinned OCI boot bundle reference: `oci://registry/repo@sha256:<64hex>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Named worker trust policy required before this image may run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_trust: Option<String>,
+    /// Seconds a lease may wait for image pull and policy verification (default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_timeout_secs: Option<u32>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -338,6 +347,74 @@ impl Host {
     }
 }
 
+pub fn valid_image_repository(repo: &str) -> bool {
+    if repo.is_empty()
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || repo.contains('@')
+        || repo.contains("://")
+        || repo.bytes().any(|b| b.is_ascii_uppercase())
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+    {
+        return false;
+    }
+    let mut parts = repo.split('/');
+    let host = parts.next().unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    if let Some((_, port)) = host.rsplit_once(':')
+        && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let mut has_path = false;
+    for segment in parts {
+        has_path = true;
+        if segment.is_empty()
+            || segment.contains(':')
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+            || !segment
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !segment
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return false;
+        }
+    }
+    has_path
+}
+
+pub fn valid_image_reference(reference: &str) -> bool {
+    let rest = if let Some(rest) = reference.strip_prefix("oci://") {
+        rest
+    } else if let Some(rest) = reference.strip_prefix("https://") {
+        rest
+    } else {
+        return false;
+    };
+    let Some((repo, digest)) = rest.rsplit_once('@') else {
+        return false;
+    };
+    let Some(hash) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    valid_image_repository(repo)
+        && repo.contains('/')
+        && hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub(crate) fn valid_capabilities(names: &[String]) -> bool {
     names.len() <= 32
         && names.iter().all(|n| identifier(n))
@@ -355,6 +432,19 @@ impl Profile {
     /// Direct jobs and sandboxes run without a CI provider.
     pub fn standalone(&self) -> bool {
         self.direct || self.sandbox
+    }
+
+    /// The digest identity of an image profile (`sha256:<64hex>`).
+    pub fn image_digest(&self) -> Option<&str> {
+        self.image
+            .as_deref()?
+            .rsplit_once('@')
+            .map(|(_, digest)| digest)
+    }
+
+    /// Seconds a lease may wait for image ensure and policy verification.
+    pub fn image_timeout_secs(&self) -> u32 {
+        self.image_pull_timeout_secs.unwrap_or(300)
     }
 
     /// Whether a job could be routed to either profile: the guest platform is
@@ -396,6 +486,9 @@ impl Profile {
             && self.capabilities == other.capabilities
             && self.egress_https == other.egress_https
             && self.public_egress_deny == other.public_egress_deny
+            && self.image == other.image
+            && self.image_trust == other.image_trust
+            && self.image_pull_timeout_secs == other.image_pull_timeout_secs
     }
 
     pub(crate) fn notification_scope(&self) -> String {
@@ -681,6 +774,35 @@ impl Config {
                 "invalid or duplicate profile ID"
             );
             ensure!(p.priority <= 100, "profile priority must be 0..=100");
+            if let Some(image) = &p.image {
+                ensure!(
+                    valid_image_reference(image),
+                    "image must be an oci://registry/repo@sha256:<64hex> or https://origin/path@sha256:<64hex> reference"
+                );
+            }
+            if let Some(trust) = &p.image_trust {
+                ensure!(p.image.is_some(), "image_trust requires an image profile");
+                ensure!(
+                    identifier(trust) && trust.len() <= 63,
+                    "image_trust must be a policy identifier of at most 63 characters"
+                );
+                ensure!(
+                    p.image
+                        .as_deref()
+                        .is_some_and(|image| image.starts_with("oci://")),
+                    "image_trust requires an oci:// image reference"
+                );
+            }
+            if let Some(timeout) = p.image_pull_timeout_secs {
+                ensure!(
+                    p.image.is_some(),
+                    "image_pull_timeout_secs requires an image profile"
+                );
+                ensure!(
+                    (30..=3600).contains(&timeout),
+                    "image_pull_timeout_secs must be 30..=3600"
+                );
+            }
             ensure!(
                 valid_host_labels(&p.host_selector),
                 "host_selector requires identifiers of at most 63 characters and printable values"
@@ -876,16 +998,31 @@ impl Config {
                 "runner account must be non-root"
             );
             ensure!(identifier(&p.image_marker), "invalid pilot image marker");
+            if p.os != GuestOs::Linux {
+                ensure!(
+                    p.image.is_none()
+                        && p.image_trust.is_none()
+                        && p.image_pull_timeout_secs.is_none(),
+                    "image, image_trust and image_pull_timeout_secs require a Linux profile"
+                );
+            }
             match p.os {
                 GuestOs::Linux => {
                     ensure!(
                         p.macos_image.is_none() && p.windows_image.is_none(),
                         "Linux profile cannot use a native guest image"
                     );
-                    ensure!(
-                        p.rootfs.starts_with('/') && p.kernel.starts_with('/'),
-                        "image and kernel must be absolute host paths"
-                    );
+                    if p.image.is_some() {
+                        ensure!(
+                            p.rootfs.is_empty() && p.kernel.is_empty() && p.initrd.is_none(),
+                            "image profiles cannot set rootfs, kernel or initrd paths"
+                        );
+                    } else {
+                        ensure!(
+                            p.rootfs.starts_with('/') && p.kernel.starts_with('/'),
+                            "image and kernel must be absolute host paths"
+                        );
+                    }
                 }
                 GuestOs::Macos => {
                     ensure!(

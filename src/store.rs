@@ -82,6 +82,35 @@ pub struct Lease {
     /// `preempted` or `drained`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// When this lease first began waiting for image ensure/policy verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_started_at: Option<i64>,
+    /// Next scheduled poll or retry for image ensure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_retry_at: Option<i64>,
+    /// Number of failed image waits observed for this lease.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub image_retries: u32,
+    /// Consecutive image status polls that returned 404.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub image_missing_polls: u8,
+    /// The next image request is a status GET while true, ensure POST while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_polling: bool,
+    /// The next ensure call should send `retry: true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_retry_requested: bool,
+    /// Completed image pull/policy wait duration for this lease, once verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_seconds: Option<u64>,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 /// Why a sandbox request was refused without changing the ledger.
@@ -837,6 +866,13 @@ impl Store {
             renew_by: None,
             claimed_at: None,
             stop_reason: None,
+            image_started_at: None,
+            image_retry_at: None,
+            image_retries: 0,
+            image_missing_polls: 0,
+            image_polling: false,
+            image_retry_requested: false,
+            image_pull_seconds: None,
         };
         tx.execute(
             "INSERT INTO leases(id,request_key,payload) VALUES (?1,?2,?3)",
@@ -867,6 +903,11 @@ impl Store {
             "INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key, value.to_string()],
         )?;
+        Ok(())
+    }
+
+    pub fn clear_observation(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key=?1", [key])?;
         Ok(())
     }
 

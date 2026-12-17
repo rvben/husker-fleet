@@ -1,6 +1,9 @@
 use crate::{
     config::Config,
-    ports::{Backend, FailureKind, ProviderFailure, RemoteFailure, Session, Unprovisioned, Vm},
+    ports::{
+        Backend, FailureKind, ImageCall, ImageCreateFailure, ProviderFailure, RemoteFailure,
+        Session, Unprovisioned, Vm,
+    },
     store::{JobResult, Lease, Store, Work},
 };
 use anyhow::{Context, Result, ensure};
@@ -199,7 +202,7 @@ impl<B: Backend> Controller<B> {
             .map(|l| l.id)
             .collect();
         for id in unfinished {
-            let current = now + started.elapsed().as_secs() as i64;
+            let mut current = now + started.elapsed().as_secs() as i64;
             // Read each lease when its turn comes: an earlier lease's host
             // calls take time, and a client may have renewed or released this
             // one meanwhile.
@@ -231,6 +234,16 @@ impl<B: Backend> Controller<B> {
             if let Some(ending) = self.store.end_if_due(&l.id, current)? {
                 l = ending;
             }
+            if l.image_started_at.is_some()
+                && l.profile.image.is_some()
+                && (l.phase != "reserved" || l.cancelled)
+                && !l
+                    .failure
+                    .as_deref()
+                    .is_some_and(|failure| failure.starts_with("image_"))
+            {
+                self.clear_image_observation(&l);
+            }
             if l.needs_demand_revalidation(current) {
                 // Discovery may have observed this job before another runner
                 // claimed it. Never carry that snapshot through a slot wait.
@@ -241,6 +254,13 @@ impl<B: Backend> Controller<B> {
             }
             if !admit && l.phase == "reserved" {
                 continue;
+            }
+            if l.phase == "reserved" && l.profile.image.is_some() {
+                if !self.advance_image(&mut l, current).await? {
+                    continue;
+                }
+                // VM lifetime starts immediately before create, not before ensure.
+                current = now + started.elapsed().as_secs() as i64;
             }
             let phase_before = l.phase.clone();
             let boot_timeout = l
@@ -808,6 +828,199 @@ impl<B: Backend> Controller<B> {
         Ok(())
     }
 
+    fn fail_image(lease: &mut Lease, failure: &str, now: i64) {
+        lease.outcome = Some("failed".into());
+        lease.failure = Some(failure.into());
+        lease.failed_at = Some(now);
+        lease.phase = "cleaning".into();
+        lease.issue = Some("provisioning_failed".into());
+        lease.image_retry_at = None;
+        lease.image_polling = false;
+        lease.image_retry_requested = false;
+    }
+
+    fn observe_image(&self, lease: &Lease, state: &str, code: Option<&str>, now: i64) {
+        self.observe_image_with_started(lease, state, code, now, lease.image_started_at);
+    }
+
+    fn observe_image_with_started(
+        &self,
+        lease: &Lease,
+        state: &str,
+        code: Option<&str>,
+        now: i64,
+        started_at: Option<i64>,
+    ) {
+        let (Some(host), Some(digest)) = (lease.host.as_ref(), lease.profile.image_digest()) else {
+            return;
+        };
+        let value = serde_json::json!({
+            "lease": lease.id,
+            "host": host.id,
+            "profile": lease.profile.id,
+            "digest": digest,
+            "trust_policy": lease.profile.image_trust,
+            "state": state,
+            "code": code,
+            "started_at": started_at,
+            "observed_at": now,
+        });
+        let _ = self
+            .store
+            .observation(&format!("image:{}:{}", host.id, lease.profile.id), &value);
+    }
+
+    fn clear_image_observation(&self, lease: &Lease) {
+        let (Some(host), Some(_)) = (lease.host.as_ref(), lease.profile.image_digest()) else {
+            return;
+        };
+        let key = format!("image:{}:{}", host.id, lease.profile.id);
+        let Ok(Some(observation)) = self.store.observation_value(&key) else {
+            return;
+        };
+        if observation["lease"].as_str() != Some(lease.id.as_str())
+            || observation["state"].as_str() == Some("present")
+        {
+            return;
+        }
+        let _ = self.store.clear_observation(&key);
+    }
+
+    /// Ensure a profile image is present and policy-verified before creating its
+    /// VM. Returns true when the lease may proceed to VM creation in this tick.
+    async fn advance_image(&mut self, lease: &mut Lease, now: i64) -> Result<bool> {
+        let Some(host) = lease.host.clone() else {
+            Self::fail_image(lease, "image_unavailable", now);
+            self.observe_image(lease, "failed", Some("image_unavailable"), now);
+            self.store.save(lease)?;
+            return Ok(false);
+        };
+        if lease.profile.image_digest().is_none() {
+            return Ok(true);
+        }
+        if let Some(started) = lease.image_started_at
+            && now.saturating_sub(started) > i64::from(lease.profile.image_timeout_secs())
+        {
+            Self::fail_image(lease, "image_pull_timed_out", now);
+            self.observe_image(lease, "failed", Some("image_pull_timed_out"), now);
+            self.store.save(lease)?;
+            return Ok(false);
+        }
+        if let Some(retry_at) = lease.image_retry_at {
+            if now < retry_at {
+                return Ok(false);
+            }
+            lease.image_retry_at = None;
+        }
+        let polling_call = lease.image_polling;
+        let retry_requested = lease.image_retry_requested;
+        lease.image_retry_requested = false;
+        let call = if polling_call {
+            self.backend.image_status(lease).await
+        } else {
+            self.backend.image_ensure(lease, retry_requested).await
+        };
+        match call {
+            ImageCall::Verified => {
+                let started_at = lease.image_started_at;
+                if let Some(started) = started_at {
+                    lease.image_pull_seconds = Some(now.saturating_sub(started).max(0) as u64);
+                }
+                lease.image_started_at = None;
+                lease.image_retry_at = None;
+                lease.image_retries = 0;
+                lease.image_missing_polls = 0;
+                lease.image_polling = false;
+                lease.image_retry_requested = false;
+                lease.issue = None;
+                self.observe_image_with_started(lease, "present", None, now, started_at);
+                self.store.save(lease)?;
+                Ok(true)
+            }
+            ImageCall::Pending => {
+                lease.image_started_at.get_or_insert(now);
+                lease.issue = Some("image_pulling".into());
+                lease.image_polling = true;
+                lease.image_retry_at = Some(now.saturating_add(1));
+                if polling_call {
+                    lease.image_missing_polls = 0;
+                }
+                self.observe_image(lease, "pulling", None, now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+            ImageCall::Reensure => {
+                lease.image_started_at.get_or_insert(now);
+                lease.issue = Some("image_pulling".into());
+                lease.image_polling = false;
+                lease.image_retry_requested = false;
+                lease.image_retry_at = Some(now.saturating_add(1));
+                lease.image_missing_polls = 0;
+                self.observe_image(lease, "pulling", None, now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+            ImageCall::MissingRecord => {
+                lease.image_started_at.get_or_insert(now);
+                lease.image_missing_polls = lease.image_missing_polls.saturating_add(1);
+                if lease.image_missing_polls >= 2 {
+                    Self::fail_image(lease, "image_unavailable", now);
+                    self.observe_image(lease, "failed", Some("image_unavailable"), now);
+                    self.store.save(lease)?;
+                    return Ok(false);
+                }
+                lease.issue = Some("image_pulling".into());
+                lease.image_polling = false;
+                lease.image_retry_at = None;
+                lease.image_retry_requested = false;
+                self.observe_image(lease, "pulling", None, now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+            ImageCall::Retryable { code } => {
+                lease.image_started_at.get_or_insert(now);
+                let delay = (5i64 << lease.image_retries.min(4)).min(60);
+                lease.image_retry_at = Some(now.saturating_add(delay));
+                lease.image_retries = lease.image_retries.saturating_add(1);
+                if polling_call {
+                    lease.image_missing_polls = 0;
+                }
+                lease.image_polling = false;
+                lease.image_retry_requested = true;
+                lease.issue = Some("image_pulling".into());
+                self.observe_image(lease, "pulling", Some(&code), now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+            ImageCall::Terminal { code } => {
+                lease.image_started_at.get_or_insert(now);
+                let failure = crate::ports::image_failure_code(&code);
+                Self::fail_image(lease, failure, now);
+                self.observe_image(lease, "failed", Some(failure), now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+            ImageCall::Unavailable => {
+                Self::fail_image(lease, "image_unavailable", now);
+                self.observe_image(lease, "failed", Some("image_unavailable"), now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+            ImageCall::Transport => {
+                lease.image_started_at.get_or_insert(now);
+                let _ = self.store.record_host_failure(&host.id, now);
+                let delay = (5i64 << lease.image_retries.min(4)).min(60);
+                lease.image_retry_at = Some(now.saturating_add(delay));
+                lease.image_retries = lease.image_retries.saturating_add(1);
+                lease.image_retry_requested = false;
+                lease.issue = Some("image_pulling".into());
+                self.observe_image(lease, "pulling", Some("transport"), now);
+                self.store.save(lease)?;
+                Ok(false)
+            }
+        }
+    }
+
     /// Plan priority preemption for queued real requests that still do not fit
     /// after standby preemption. Victims are cancelled now; admission places the
     /// waiting request on a later tick after cleanup frees the host.
@@ -1015,6 +1228,16 @@ impl<B: Backend> Controller<B> {
                 let vm = match self.backend.create_vm(l).await {
                     Ok(vm) => vm,
                     Err(error) => {
+                        if let Some(failure) = error.downcast_ref::<ImageCreateFailure>() {
+                            l.create_uncertain = false;
+                            l.phase = "finished".into();
+                            l.outcome = Some("failed".into());
+                            l.failure = Some(failure.0.into());
+                            l.failed_at = Some(now);
+                            l.issue = None;
+                            self.observe_image(l, "failed", Some(failure.0), now);
+                            return Ok(());
+                        }
                         if error
                             .downcast_ref::<RemoteFailure>()
                             .is_some_and(|failure| failure.0 == FailureKind::HostMemoryPressure)

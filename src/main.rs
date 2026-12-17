@@ -1,8 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use husker_fleet::{
-    client, config::Config, controller::Controller, demand, display, health, insights, mcp, notify,
-    ops, ports::HttpBackend, store::Store, tui, ui, webhook,
+    client,
+    config::{Architecture, Config},
+    controller::Controller,
+    demand, display, health, insights, mcp, notify, ops,
+    ports::{HttpBackend, ImageCall},
+    store::Store,
+    tui, ui, webhook,
 };
 use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, time::Duration};
 
@@ -269,6 +274,50 @@ enum ImageAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Package boot files into a deterministic boot-bundle tar and OCI manifest.
+    Bundle {
+        #[arg(long)]
+        rootfs: PathBuf,
+        #[arg(long)]
+        kernel: PathBuf,
+        #[arg(long)]
+        initrd: Option<PathBuf>,
+        #[arg(long)]
+        marker: String,
+        #[arg(long, default_value = "x64")]
+        arch: Architecture,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        oci_manifest: PathBuf,
+        /// Registry/repository without a digest, e.g. ghcr.io/rvben/agent-box.
+        #[arg(long)]
+        reference: String,
+    },
+    /// List cached images across hosts serving image profiles (GET only).
+    Status,
+    /// Ensure or pull a profile image on its hosts. Requires --live.
+    Ensure {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        host: Option<String>,
+        /// Clear failed pull or failed/stale policy state on the worker.
+        #[arg(long)]
+        retry: bool,
+        #[arg(long)]
+        live: bool,
+    },
+    /// Prune unused images on one host outside configured profiles and live leases.
+    Prune {
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u32).range(0..=86400))]
+        min_age_secs: u32,
+        /// Delete images instead of showing the dry-run plan.
+        #[arg(long)]
+        live: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -323,6 +372,18 @@ fn record_telemetry(store: &Store, key: &str, value: &serde_json::Value) {
     }
 }
 
+fn image_call_state(call: &ImageCall) -> (&'static str, Option<String>) {
+    match call {
+        ImageCall::Verified => ("present", None),
+        ImageCall::Pending | ImageCall::Reensure => ("pulling", None),
+        ImageCall::MissingRecord => ("missing", Some("missing_record".into())),
+        ImageCall::Retryable { code } => ("retrying", Some(code.clone())),
+        ImageCall::Terminal { code } => ("failed", Some(code.clone())),
+        ImageCall::Unavailable => ("failed", Some("image_unavailable".into())),
+        ImageCall::Transport => ("failed", Some("worker_unavailable".into())),
+    }
+}
+
 fn record_audit(store: &Store, action: &str, detail: serde_json::Value) {
     let mut entry = serde_json::json!({
         "audit": action,
@@ -336,11 +397,24 @@ fn record_audit(store: &Store, action: &str, detail: serde_json::Value) {
     }
 }
 
+fn image_observation_for(
+    store: &Store,
+    lease: &husker_fleet::store::Lease,
+) -> Result<serde_json::Value> {
+    let (Some(host), Some(_)) = (lease.host.as_ref(), lease.profile.image_digest()) else {
+        return Ok(serde_json::Value::Null);
+    };
+    Ok(store
+        .observation_value(&format!("image:{}:{}", host.id, lease.profile.id))?
+        .unwrap_or(serde_json::Value::Null))
+}
+
 fn describe_lease(store: &Store, id: &str, now: i64) -> Result<serde_json::Value> {
     let lease = store.lease(id)?.context("unknown lease")?;
     let mut value = serde_json::to_value(&lease)?;
     value["conditions"] =
         serde_json::to_value(husker_fleet::conditions::lease_conditions(&lease, now))?;
+    value["image_observation"] = image_observation_for(store, &lease)?;
     Ok(value)
 }
 
@@ -384,6 +458,7 @@ fn describe_host(config: &Config, store: &Store, id: &str, now: i64) -> Result<s
         "circuit_failures": store.host_circuit_failures(&host.id)?,
         "reachable": reachable,
         "conditions": husker_fleet::conditions::host_conditions(reachable, drained, quarantined, circuit_open),
+        "image_observations": store.observations_with_prefix(&format!("image:{}:", host.id))?,
     }))
 }
 
@@ -479,6 +554,33 @@ async fn main() -> Result<()> {
             host: host.clone(),
             kernel: kernel.clone(),
             dry_run,
+        })?;
+        print!("{summary}");
+        return Ok(());
+    }
+    if let Command::Image {
+        action:
+            ImageAction::Bundle {
+                ref rootfs,
+                ref kernel,
+                ref initrd,
+                ref marker,
+                arch,
+                ref output,
+                ref oci_manifest,
+                ref reference,
+            },
+    } = cli.command
+    {
+        let summary = ops::image_bundle(&ops::ImageBundleArgs {
+            rootfs: rootfs.clone(),
+            kernel: kernel.clone(),
+            initrd: initrd.clone(),
+            marker: marker.clone(),
+            arch,
+            output: output.clone(),
+            oci_manifest: oci_manifest.clone(),
+            reference: reference.clone(),
         })?;
         print!("{summary}");
         return Ok(());
@@ -798,10 +900,227 @@ async fn main() -> Result<()> {
         | Command::Up { .. }
         | Command::Mcp { .. }
         | Command::Doctor
-        | Command::Image { .. }
         | Command::Api { .. }
         | Command::Sandbox { .. }
         | Command::Webhook { .. } => unreachable!(),
+        Command::Image { action } => match action {
+            ImageAction::Build { .. } | ImageAction::Bundle { .. } => unreachable!(),
+            ImageAction::Status => {
+                let config = load(&cli.config)?;
+                let backend = HttpBackend::configured(&config)?;
+                let now = chrono::Utc::now().timestamp();
+                let mut hosts = Vec::new();
+                for host in &config.hosts {
+                    if !config
+                        .profiles
+                        .iter()
+                        .any(|profile| profile.image.is_some() && profile.hosts.contains(&host.id))
+                    {
+                        continue;
+                    }
+                    let inventory = backend
+                        .list_images(host)
+                        .await
+                        .with_context(|| format!("host {}", host.id))?;
+                    hosts.push(serde_json::json!({
+                        "host": host.id,
+                        "images": inventory["images"],
+                        "total": inventory["total"],
+                    }));
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "observed_at": now,
+                        "hosts": hosts,
+                    }))?
+                );
+            }
+            ImageAction::Ensure {
+                profile,
+                host,
+                retry,
+                live,
+            } => {
+                ensure!(
+                    live,
+                    "external mutations are disabled; pass --live to ensure profile images"
+                );
+                let config = load(&cli.config)?;
+                let backend = HttpBackend::configured(&config)?;
+                let target = config
+                    .profiles
+                    .iter()
+                    .find(|candidate| candidate.id == profile)
+                    .context("unknown profile")?;
+                let reference = target
+                    .image
+                    .clone()
+                    .context("profile has no image reference")?;
+                let digest = target
+                    .image_digest()
+                    .context("profile has no image digest")?
+                    .to_owned();
+                let selected: Vec<&husker_fleet::config::Host> = if let Some(id) = &host {
+                    let selected = config
+                        .hosts
+                        .iter()
+                        .find(|candidate| &candidate.id == id)
+                        .context("unknown host")?;
+                    ensure!(
+                        target.hosts.contains(id),
+                        "profile does not target this host"
+                    );
+                    vec![selected]
+                } else {
+                    target
+                        .hosts
+                        .iter()
+                        .filter_map(|id| config.hosts.iter().find(|candidate| &candidate.id == id))
+                        .collect()
+                };
+                ensure!(!selected.is_empty(), "profile has no configured hosts");
+                let mut results = Vec::new();
+                let mut failed = false;
+                let timeout =
+                    std::time::Duration::from_secs(u64::from(target.image_timeout_secs()));
+                for selected_host in selected {
+                    let start = tokio::time::Instant::now();
+                    let mut call = backend
+                        .image_ensure_profile(selected_host, target, retry)
+                        .await;
+                    let mut timed_out = false;
+                    while matches!(call, ImageCall::Pending | ImageCall::Reensure) {
+                        if start.elapsed() >= timeout {
+                            timed_out = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if start.elapsed() >= timeout {
+                            timed_out = true;
+                            break;
+                        }
+                        call = if matches!(call, ImageCall::Reensure) {
+                            backend
+                                .image_ensure_profile(selected_host, target, false)
+                                .await
+                        } else {
+                            backend.image_status_profile(selected_host, target).await
+                        };
+                    }
+                    let (state, error) = if timed_out {
+                        ("failed", Some("image_pull_timed_out".to_owned()))
+                    } else {
+                        let (state, error) = image_call_state(&call);
+                        (state, error)
+                    };
+                    let succeeded = !timed_out && matches!(call, ImageCall::Verified);
+                    let observed_state = if succeeded {
+                        Some("present")
+                    } else if !timed_out && matches!(call, ImageCall::Terminal { .. }) {
+                        Some("failed")
+                    } else {
+                        None
+                    };
+                    if let Some(observed_state) = observed_state {
+                        let key = format!("image:{}:{}", selected_host.id, target.id);
+                        let observation_code = if !timed_out
+                            && observed_state == "failed"
+                            && let ImageCall::Terminal { code } = &call
+                        {
+                            Some(husker_fleet::ports::image_failure_code(code).to_owned())
+                        } else {
+                            None
+                        };
+                        let observation = serde_json::json!({
+                            "lease": null,
+                            "host": selected_host.id,
+                            "profile": target.id,
+                            "digest": digest,
+                            "trust_policy": target.image_trust,
+                            "state": observed_state,
+                            "code": observation_code,
+                            "started_at": null,
+                            "observed_at": chrono::Utc::now().timestamp(),
+                        });
+                        if store.observation(&key, &observation).is_err() {
+                            eprintln!("image_observation_write_failed");
+                        }
+                    }
+                    record_audit(
+                        &store,
+                        "image_ensure",
+                        serde_json::json!({
+                            "host": selected_host.id,
+                            "profile": target.id,
+                            "digest": digest,
+                            "trust_policy": target.image_trust,
+                            "retry": retry,
+                            "result": error.clone().unwrap_or_else(|| state.to_owned()),
+                        }),
+                    );
+                    if !succeeded {
+                        failed = true;
+                    }
+                    results.push(serde_json::json!({
+                        "host": selected_host.id,
+                        "profile": target.id,
+                        "image": reference,
+                        "state": state,
+                        "error": error,
+                    }));
+                }
+                println!("{}", serde_json::to_string_pretty(&results)?);
+                ensure!(!failed, "image ensure did not complete");
+            }
+            ImageAction::Prune {
+                host,
+                min_age_secs,
+                live,
+            } => {
+                let config = load(&cli.config)?;
+                let backend = HttpBackend::configured(&config)?;
+                let target = config
+                    .hosts
+                    .iter()
+                    .find(|candidate| candidate.id == host)
+                    .context("unknown host")?;
+                let mut keep: Vec<String> = config
+                    .profiles
+                    .iter()
+                    .filter(|profile| profile.image.is_some() && profile.hosts.contains(&target.id))
+                    .filter_map(|profile| profile.image_digest().map(str::to_owned))
+                    .collect();
+                for lease in store.all()?.iter().filter(|lease| !lease.terminal()) {
+                    if lease
+                        .host
+                        .as_ref()
+                        .is_some_and(|assigned| assigned.id == target.id)
+                        && let Some(digest) = lease.profile.image_digest()
+                    {
+                        keep.push(digest.to_owned());
+                    }
+                }
+                keep.sort();
+                keep.dedup();
+                let result = backend
+                    .prune_images(target, keep.clone(), min_age_secs, !live)
+                    .await?;
+                if live {
+                    record_audit(
+                        &store,
+                        "image_prune",
+                        serde_json::json!({
+                            "host": target.id,
+                            "keep": keep.len(),
+                            "removed": result["removed"].as_array().map_or(0, Vec::len),
+                            "dry_run": false,
+                        }),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        },
         Command::Insights { since } | Command::Bottlenecks { since } => {
             let report = insights::report(&store, chrono::Utc::now().timestamp(), since, None)?;
             if matches!(cli.command, Command::Bottlenecks { .. }) {
@@ -853,6 +1172,7 @@ async fn main() -> Result<()> {
             let lease = store.lease(&id)?.context("unknown lease")?;
             let now = chrono::Utc::now().timestamp();
             let conditions = husker_fleet::conditions::lease_conditions(&lease, now);
+            let image = image_observation_for(&store, &lease)?;
             let report = serde_json::json!({
                 "id": lease.id,
                 "profile": lease.profile.id,
@@ -867,7 +1187,8 @@ async fn main() -> Result<()> {
                 "claimed_at": lease.claimed_at,
                 "reserved_at": lease.reserved_at,
                 "stop_reason": lease.stop_reason,
-                "conditions": conditions
+                "conditions": conditions,
+                "image": image
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }

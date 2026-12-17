@@ -456,6 +456,12 @@
     unknown_host: "Check the profile's allowed workers.",
     image_check_failed: "Verify the guest image, marker and runner account.",
     boot_timed_out: "Check guest boot logs and the worker timeout.",
+    image_digest_mismatch: "Verify the published bundle and its pinned digest.",
+    image_manifest_invalid: "Rebuild the bundle with a supported manifest schema.",
+    image_trust_denied: "Check the worker trust policy and image signature.",
+    image_pull_failed: "Check registry credentials and the pinned image reference.",
+    image_unavailable: "Check the worker image API and whether the image was pruned.",
+    image_pull_timed_out: "Check registry speed, worker image store and pull budget.",
     demand_revalidation_pending: "Waiting for a fresh job observation.",
   };
 

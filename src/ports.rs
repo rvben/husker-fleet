@@ -1,5 +1,5 @@
 use crate::{
-    config::{Architecture, Config, GuestOs, Host, HostBackend},
+    config::{Architecture, Config, GuestOs, Host, HostBackend, Profile},
     store::{JobResult, Lease},
 };
 use anyhow::{Context, Result, ensure};
@@ -125,10 +125,58 @@ pub struct Session {
     pub exit_code: Option<i32>,
 }
 
+/// Outcome of an image ensure request or status poll, with worker application
+/// failures separated from host-attributable transport reachability failures.
+/// Map a bounded worker image error code to the lease failure code.
+pub fn image_failure_code(code: &str) -> &'static str {
+    match code {
+        "digest_mismatch" => "image_digest_mismatch",
+        "manifest_invalid" => "image_manifest_invalid",
+        "trust_denied" | "trust_policy_unavailable" => "image_trust_denied",
+        "registry_auth" | "registry_not_found" | "pull_failed" => "image_pull_failed",
+        _ => "image_unavailable",
+    }
+}
+
+/// A definite create rejection tied to image state, mapped to a lease failure
+/// code without counting as a host transport failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageCreateFailure(pub &'static str);
+impl std::fmt::Display for ImageCreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ImageCreateFailure {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageCall {
+    Verified,
+    Pending,
+    /// Content is present but the requested policy check is missing or pending
+    /// in a status poll; re-POST ensure so the worker starts/restarts it.
+    Reensure,
+    MissingRecord,
+    Retryable {
+        code: String,
+    },
+    Terminal {
+        code: String,
+    },
+    Unavailable,
+    Transport,
+}
+
 #[async_trait]
 pub trait Backend: Sync {
     async fn inventory(&self, host: &Host) -> Result<Vec<Vm>>;
     async fn create_vm(&self, lease: &Lease) -> Result<Vm>;
+    async fn image_ensure(&self, _lease: &Lease, _retry: bool) -> ImageCall {
+        ImageCall::Unavailable
+    }
+    async fn image_status(&self, _lease: &Lease) -> ImageCall {
+        ImageCall::Unavailable
+    }
     async fn vm(&self, lease: &Lease) -> Result<Option<Vm>>;
     async fn ready(&self, _lease: &Lease) -> Result<bool> {
         Ok(true)
@@ -152,23 +200,137 @@ pub trait Backend: Sync {
     async fn delete_runner(&self, lease: &Lease, id: u64) -> Result<()>;
 }
 
+enum ImageHttp {
+    Response(StatusCode, Option<Value>),
+    Transport,
+    Unavailable,
+}
+
+fn known_image_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "digest_mismatch"
+            | "manifest_invalid"
+            | "invalid_reference"
+            | "registry_auth"
+            | "registry_not_found"
+            | "pull_failed"
+            | "store_full"
+            | "trust_denied"
+            | "trust_policy_unavailable"
+            | "retry_rate_limited"
+    )
+}
+
+fn image_http_failure(status: StatusCode, body: &Option<Value>) -> anyhow::Error {
+    let code = body
+        .as_ref()
+        .and_then(|value| value.pointer("/error/code"))
+        .and_then(Value::as_str)
+        .filter(|code| known_image_error_code(code));
+    match code {
+        Some(code) => anyhow::anyhow!("image request failed: {code}"),
+        None => anyhow::anyhow!("image request failed: HTTP {}", status.as_u16()),
+    }
+}
+
+fn parse_image_record(profile: &Profile, value: &Value, status_poll: bool) -> ImageCall {
+    match value["state"].as_str() {
+        Some("present") => {
+            if let Some(policy) = &profile.image_trust {
+                let check = &value["policy_checks"][policy];
+                match check["state"].as_str() {
+                    Some("verified") => ImageCall::Verified,
+                    Some("failed") => ImageCall::Terminal {
+                        code: "trust_denied".into(),
+                    },
+                    Some("pending") | None if status_poll => ImageCall::Reensure,
+                    Some("pending") | None => ImageCall::Pending,
+                    _ => ImageCall::Unavailable,
+                }
+            } else {
+                ImageCall::Verified
+            }
+        }
+        Some("failed") => {
+            let Some(code) = value["error"]["code"]
+                .as_str()
+                .filter(|code| known_image_error_code(code))
+            else {
+                return ImageCall::Unavailable;
+            };
+            let retryable = value["error"]["retryable"].as_bool().unwrap_or(false);
+            if code == "store_full" || retryable {
+                ImageCall::Retryable {
+                    code: code.to_owned(),
+                }
+            } else {
+                ImageCall::Terminal {
+                    code: code.to_owned(),
+                }
+            }
+        }
+        Some("pulling" | "verifying" | "pending") => ImageCall::Pending,
+        _ => ImageCall::Unavailable,
+    }
+}
+
+fn parse_image_error(status: StatusCode, body: &Option<Value>) -> ImageCall {
+    if status.as_u16() == 507 {
+        return ImageCall::Retryable {
+            code: "store_full".into(),
+        };
+    }
+    if status.is_server_error() {
+        return ImageCall::Transport;
+    }
+    if let Some(error) = body
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .filter(|error| error.is_object())
+    {
+        let Some(code) = error["code"]
+            .as_str()
+            .filter(|code| known_image_error_code(code))
+        else {
+            return ImageCall::Unavailable;
+        };
+        if code == "store_full" {
+            return ImageCall::Retryable {
+                code: "store_full".into(),
+            };
+        }
+        let retryable = error["retryable"].as_bool().unwrap_or(false);
+        return if retryable {
+            ImageCall::Retryable {
+                code: code.to_owned(),
+            }
+        } else {
+            ImageCall::Terminal {
+                code: code.to_owned(),
+            }
+        };
+    }
+    ImageCall::Unavailable
+}
+
 #[derive(clap::Args)]
 pub struct Onboard {
     #[arg(long)]
-    id: String,
+    pub id: String,
     #[arg(long)]
-    url: String,
+    pub url: String,
     #[arg(long)]
-    token_env: String,
+    pub token_env: String,
     /// Required for Linux workers that omit architecture from health.
     #[arg(long)]
-    arch: Option<Architecture>,
+    pub arch: Option<Architecture>,
     #[arg(long)]
-    slots: std::num::NonZeroU32,
+    pub slots: std::num::NonZeroU32,
     #[arg(long)]
-    cpus: std::num::NonZeroU32,
+    pub cpus: std::num::NonZeroU32,
     #[arg(long)]
-    memory_mib: std::num::NonZeroU32,
+    pub memory_mib: std::num::NonZeroU32,
 }
 
 #[derive(Clone)]
@@ -200,6 +362,15 @@ pub struct HostProbe {
     pub job_session_api: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_api: Option<bool>,
+    /// Worker image store contract availability for hosts serving image profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_api: Option<bool>,
+    /// Trust policy names advertised by GET /v1/image-policies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_policies: Option<Vec<String>>,
+    /// Required profile trust policies missing from the worker policy list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_policy_missing: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -221,6 +392,8 @@ impl ProbeReport {
                 && h.readiness_api
                 && h.job_session_api != Some(false)
                 && h.sandbox_api != Some(false)
+                && h.image_api != Some(false)
+                && h.image_policy_missing.as_ref().is_none_or(Vec::is_empty)
         }) && self.profiles.iter().all(|p| {
             p.repository_private == Some(true)
                 && p.gitea_actions_ready != Some(false)
@@ -390,7 +563,10 @@ impl HttpBackend {
             labels: Default::default(),
             taints: Default::default(),
         };
-        let api = self.probe_host(&host, Some(&health), true, true).await;
+        let supports_images = health["capabilities"]["images"].as_u64() == Some(1);
+        let api = self
+            .probe_host(&host, Some(&health), true, true, supports_images, &[])
+            .await;
         ensure!(
             api.inventory_accessible
                 && api.hard_expiry_api
@@ -409,6 +585,10 @@ impl HttpBackend {
         ] {
             capabilities.insert(key.into(), json!(health["capabilities"][key].as_bool()));
         }
+        capabilities.insert(
+            "images".into(),
+            json!(health["capabilities"]["images"].as_u64()),
+        );
         let entry = format!("[[hosts]]\n{}", toml::to_string(&host)?);
         Ok(json!({"host":host,"toml":entry,"api":api,"capabilities":capabilities}))
     }
@@ -419,6 +599,8 @@ impl HttpBackend {
         health: Option<&Value>,
         jobs: bool,
         sandboxes: bool,
+        images: bool,
+        required_policies: &[String],
     ) -> HostProbe {
         let schema = self
             .request::<Value>(
@@ -438,6 +620,47 @@ impl HttpBackend {
             .and_then(Value::as_str)
             .filter(|version| !version.is_empty())
             .map(str::to_owned);
+        let image_api = images.then(|| {
+            health.is_some_and(|h| h["capabilities"]["images"].as_u64() == Some(1))
+                && schema.as_ref().is_some_and(|s| {
+                    [
+                        "/paths/~1v1~1images/get",
+                        "/paths/~1v1~1images~1ensure/post",
+                        "/paths/~1v1~1images~1{digest}/get",
+                        "/paths/~1v1~1images~1prune/post",
+                        "/paths/~1v1~1image-policies/get",
+                    ]
+                    .iter()
+                    .all(|pointer| s.pointer(pointer).is_some())
+                        && s.pointer("/components/schemas/CreateVmRequest")
+                            .is_some_and(|request| {
+                                schema_property(s, request, "image_digest", 0)
+                                    && schema_property(s, request, "trust_policy", 0)
+                                    && !schema_required(s, request, "rootfs_path", 0)
+                                    && !schema_required(s, request, "kernel_path", 0)
+                            })
+                })
+        });
+        let (image_policies, image_policy_missing) = if images {
+            let policies = self.image_policies(host).await.ok();
+            let missing = required_policies
+                .iter()
+                .filter(|required| {
+                    policies
+                        .as_ref()
+                        .is_none_or(|listed| !listed.iter().any(|name| name == *required))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if required_policies.is_empty() {
+                (policies, None)
+            } else {
+                (policies, Some(missing))
+            }
+        } else {
+            (None, None)
+        };
+        let image_api = image_api.map(|ok| ok && image_policies.is_some());
         HostProbe {
             host: host.id.clone(),
             healthy_backend: health
@@ -467,6 +690,9 @@ impl HttpBackend {
                             .is_some()
                 })
             }),
+            image_api,
+            image_policies,
+            image_policy_missing,
             sandbox_api: sandboxes.then(|| {
                 schema.as_ref().is_some_and(|s| {
                     [
@@ -508,12 +734,19 @@ impl HttpBackend {
                     .iter()
                     .filter(|p| p.hosts.contains(&host.id))
             };
+            let images = profiles().any(|p| p.image.is_some());
+            let mut required_policies: Vec<String> =
+                profiles().filter_map(|p| p.image_trust.clone()).collect();
+            required_policies.sort();
+            required_policies.dedup();
             report.hosts.push(
                 self.probe_host(
                     host,
                     health.as_ref(),
                     profiles().any(|p| p.standalone()),
                     profiles().any(|p| p.sandbox),
+                    images,
+                    &required_policies,
                 )
                 .await,
             );
@@ -711,6 +944,295 @@ impl HttpBackend {
         })?))
     }
 
+    async fn create_vm_image(&self, host: &Host, body: Value) -> Result<Vm> {
+        let Ok(token) = (self.secret_source)(&host.token_env) else {
+            return Err(RemoteFailure(FailureKind::NotSent).into());
+        };
+        let mut response = self
+            .client
+            .post(format!("{}{}", host.url.trim_end_matches('/'), "/v1/vms"))
+            .timeout(Duration::from_secs(150))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                RemoteFailure(if error.is_connect() || error.is_builder() {
+                    FailureKind::NotSent
+                } else {
+                    FailureKind::Ambiguous
+                })
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json::<Vm>()
+                .await
+                .map_err(|_| anyhow::anyhow!("invalid remote JSON response"));
+        }
+        let mut bytes = Vec::new();
+        let mut oversized = false;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > 4096 {
+                        oversized = true;
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    oversized = true;
+                    break;
+                }
+            }
+        }
+        let error_body = if oversized {
+            None
+        } else {
+            serde_json::from_slice::<Value>(&bytes).ok()
+        };
+        if status == StatusCode::TOO_MANY_REQUESTS
+            && error_body.as_ref().and_then(|value| value["kind"].as_str())
+                == Some("host_memory_reserve")
+        {
+            return Err(RemoteFailure(FailureKind::HostMemoryPressure).into());
+        }
+        let code = error_body
+            .as_ref()
+            .and_then(|value| value.pointer("/error/code"))
+            .and_then(Value::as_str);
+        if status == StatusCode::CONFLICT && code == Some("image_not_present") {
+            return Err(ImageCreateFailure("image_unavailable").into());
+        }
+        if status == StatusCode::UNPROCESSABLE_ENTITY && code == Some("image_policy_unverified") {
+            return Err(ImageCreateFailure("image_trust_denied").into());
+        }
+        Err(RemoteFailure(
+            if status.is_client_error()
+                && status != StatusCode::REQUEST_TIMEOUT
+                && status != StatusCode::TOO_MANY_REQUESTS
+                && status != StatusCode::CONFLICT
+            {
+                FailureKind::Rejected
+            } else {
+                FailureKind::Ambiguous
+            },
+        )
+        .into())
+    }
+
+    async fn image_http(
+        &self,
+        host: &Host,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> ImageHttp {
+        let Ok(token) = (self.secret_source)(&host.token_env) else {
+            return ImageHttp::Unavailable;
+        };
+        let timeout = if method == Method::GET { 10 } else { 150 };
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", host.url.trim_end_matches('/')))
+            .timeout(Duration::from_secs(timeout))
+            .bearer_auth(token);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let Ok(mut response) = request.send().await else {
+            return ImageHttp::Transport;
+        };
+        let status = response.status();
+        let mut bytes = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > 1024 * 1024 {
+                        return ImageHttp::Response(status, None);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return ImageHttp::Transport,
+            }
+        }
+        let value = if bytes.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&bytes).ok()
+        };
+        ImageHttp::Response(status, value)
+    }
+
+    async fn image_ensure_for(&self, host: &Host, profile: &Profile, retry: bool) -> ImageCall {
+        let Some(reference) = profile.image.as_deref() else {
+            return ImageCall::Unavailable;
+        };
+        let mut body = json!({"reference": reference, "retry": retry});
+        if let Some(policy) = &profile.image_trust {
+            body["trust_policy"] = json!(policy);
+        }
+        match self
+            .image_http(host, Method::POST, "/v1/images/ensure", Some(body))
+            .await
+        {
+            ImageHttp::Transport => ImageCall::Transport,
+            ImageHttp::Unavailable => ImageCall::Unavailable,
+            ImageHttp::Response(status, body) => {
+                if status.is_success() {
+                    body.as_ref()
+                        .and_then(|value| value.get("image"))
+                        .map(|record| parse_image_record(profile, record, false))
+                        .unwrap_or(ImageCall::Unavailable)
+                } else if status == StatusCode::UNAUTHORIZED
+                    || status == StatusCode::FORBIDDEN
+                    || status == StatusCode::NOT_FOUND
+                {
+                    ImageCall::Unavailable
+                } else {
+                    parse_image_error(status, &body)
+                }
+            }
+        }
+    }
+
+    async fn image_status_for(&self, host: &Host, profile: &Profile) -> ImageCall {
+        let Some(digest) = profile.image_digest() else {
+            return ImageCall::Unavailable;
+        };
+        match self
+            .image_http(host, Method::GET, &format!("/v1/images/{digest}"), None)
+            .await
+        {
+            ImageHttp::Transport => ImageCall::Transport,
+            ImageHttp::Unavailable => ImageCall::Unavailable,
+            ImageHttp::Response(status, body) => {
+                if status.is_success() {
+                    body.as_ref()
+                        .map(|record| parse_image_record(profile, record, true))
+                        .unwrap_or(ImageCall::Unavailable)
+                } else if status == StatusCode::NOT_FOUND {
+                    ImageCall::MissingRecord
+                } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    ImageCall::Unavailable
+                } else {
+                    parse_image_error(status, &body)
+                }
+            }
+        }
+    }
+
+    pub async fn image_ensure_profile(
+        &self,
+        host: &Host,
+        profile: &Profile,
+        retry: bool,
+    ) -> ImageCall {
+        self.image_ensure_for(host, profile, retry).await
+    }
+
+    pub async fn image_status_profile(&self, host: &Host, profile: &Profile) -> ImageCall {
+        self.image_status_for(host, profile).await
+    }
+
+    pub async fn image_policies(&self, host: &Host) -> Result<Vec<String>> {
+        match self
+            .image_http(host, Method::GET, "/v1/image-policies", None)
+            .await
+        {
+            ImageHttp::Response(status, body) if status.is_success() => {
+                let body = body.context("empty image policy response")?;
+                let policies = body["policies"]
+                    .as_array()
+                    .context("invalid image policy response")?;
+                policies
+                    .iter()
+                    .map(|policy| {
+                        policy
+                            .as_str()
+                            .map(str::to_owned)
+                            .context("invalid image policy name")
+                    })
+                    .collect()
+            }
+            ImageHttp::Response(status, body) => Err(image_http_failure(status, &body)),
+            ImageHttp::Transport | ImageHttp::Unavailable => {
+                anyhow::bail!("image policy request failed: worker unavailable")
+            }
+        }
+    }
+
+    pub async fn list_images(&self, host: &Host) -> Result<Value> {
+        let mut images = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let path = match &cursor {
+                Some(cursor) => format!("/v1/images?limit=1000&cursor={cursor}"),
+                None => "/v1/images?limit=1000".to_owned(),
+            };
+            match self.image_http(host, Method::GET, &path, None).await {
+                ImageHttp::Response(status, body) if status.is_success() => {
+                    let body = body.context("empty image inventory response")?;
+                    let page_total = body["total"]
+                        .as_u64()
+                        .context("image inventory response missing total")?;
+                    let page = body["images"]
+                        .as_array()
+                        .context("invalid image inventory response")?;
+                    if page.len() > 1000 {
+                        anyhow::bail!("invalid image inventory page");
+                    }
+                    for record in page {
+                        images.push(record.clone());
+                        if images.len() > 10_000 {
+                            anyhow::bail!("image inventory exceeds 10000 entries");
+                        }
+                    }
+                    match body.get("next_cursor") {
+                        None | Some(Value::Null) => {
+                            return Ok(json!({"images": images, "total": page_total}));
+                        }
+                        Some(Value::String(next))
+                            if !next.is_empty() && cursor.as_deref() != Some(next) =>
+                        {
+                            cursor = Some(next.clone());
+                        }
+                        _ => anyhow::bail!("invalid image inventory cursor"),
+                    }
+                }
+                ImageHttp::Response(status, body) => return Err(image_http_failure(status, &body)),
+                ImageHttp::Transport | ImageHttp::Unavailable => {
+                    anyhow::bail!("image inventory request failed: worker unavailable")
+                }
+            }
+        }
+    }
+
+    pub async fn prune_images(
+        &self,
+        host: &Host,
+        keep: Vec<String>,
+        min_age_secs: u32,
+        dry_run: bool,
+    ) -> Result<Value> {
+        let body = json!({"keep": keep, "min_age_secs": min_age_secs, "dry_run": dry_run});
+        match self
+            .image_http(host, Method::POST, "/v1/images/prune", Some(body))
+            .await
+        {
+            ImageHttp::Response(status, body) if status.is_success() => {
+                body.context("empty image prune response")
+            }
+            ImageHttp::Response(status, body) => Err(image_http_failure(status, &body)),
+            ImageHttp::Transport | ImageHttp::Unavailable => {
+                anyhow::bail!("image prune request failed: worker unavailable")
+            }
+        }
+    }
+
     pub(crate) async fn husker<T: DeserializeOwned>(
         &self,
         l: &Lease,
@@ -748,6 +1270,30 @@ impl HttpBackend {
 
 // Utoipa represents the flattened create request with allOf and local references.
 // Bound reference traversal so malformed or recursive documents fail closed.
+fn schema_required(document: &Value, schema: &Value, property: &str, depth: u8) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| required.iter().any(|name| name.as_str() == Some(property)))
+        || schema
+            .get("allOf")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| schema_required(document, part, property, depth + 1))
+            })
+        || schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix('#'))
+            .and_then(|pointer| document.pointer(pointer))
+            .is_some_and(|target| schema_required(document, target, property, depth + 1))
+}
+
 fn schema_property(document: &Value, schema: &Value, property: &str, depth: u8) -> bool {
     if depth > 8 {
         return false;
@@ -774,6 +1320,18 @@ fn schema_property(document: &Value, schema: &Value, property: &str, depth: u8) 
 
 #[async_trait]
 impl Backend for HttpBackend {
+    async fn image_ensure(&self, l: &Lease, retry: bool) -> ImageCall {
+        let Some(host) = l.host.as_ref() else {
+            return ImageCall::Unavailable;
+        };
+        self.image_ensure_for(host, &l.profile, retry).await
+    }
+    async fn image_status(&self, l: &Lease) -> ImageCall {
+        let Some(host) = l.host.as_ref() else {
+            return ImageCall::Unavailable;
+        };
+        self.image_status_for(host, &l.profile).await
+    }
     async fn inventory(&self, host: &Host) -> Result<Vec<Vm>> {
         self.request(
             Method::GET,
@@ -837,12 +1395,22 @@ impl Backend for HttpBackend {
             GuestOs::Macos => body["macos_image"] = json!(l.profile.macos_image),
             GuestOs::Windows => body["windows_image"] = json!(l.profile.windows_image),
             GuestOs::Linux => {
-                body["rootfs_path"] = json!(l.profile.rootfs);
-                body["kernel_path"] = json!(l.profile.kernel);
-                if let Some(initrd) = &l.profile.initrd {
-                    body["initrd_path"] = json!(initrd);
+                if l.profile.image.is_some() {
+                    body["image_digest"] = json!(l.profile.image_digest());
+                    if let Some(policy) = &l.profile.image_trust {
+                        body["trust_policy"] = json!(policy);
+                    }
+                } else {
+                    body["rootfs_path"] = json!(l.profile.rootfs);
+                    body["kernel_path"] = json!(l.profile.kernel);
+                    if let Some(initrd) = &l.profile.initrd {
+                        body["initrd_path"] = json!(initrd);
+                    }
                 }
             }
+        }
+        if l.profile.image.is_some() {
+            return self.create_vm_image(h, body).await;
         }
         self.request(
             Method::POST,

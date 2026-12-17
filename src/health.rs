@@ -32,6 +32,21 @@ pub struct Report {
     pub warm_pool_target: BTreeMap<String, usize>,
     pub hosts: Vec<Capacity>,
     pub timings: BTreeMap<&'static str, Timing>,
+    #[serde(default)]
+    pub images: Vec<ImageStatus>,
+    #[serde(default)]
+    pub image_pull_seconds: Timing,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ImageStatus {
+    pub host: String,
+    pub profile: String,
+    pub digest: String,
+    pub trust_policy: Option<String>,
+    pub state: String,
+    pub code: Option<String>,
+    pub observed_at: i64,
 }
 
 #[derive(Serialize)]
@@ -265,7 +280,14 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         {
             alert("cleanup_stalled", &lease.id);
         }
-        if lease.phase == "reserved" && age(now, lease.reserved_at).is_some_and(|a| a > 120) {
+        let image_waiting = lease.profile.image.is_some()
+            && lease.image_started_at.is_some_and(|started| {
+                now.saturating_sub(started) <= i64::from(lease.profile.image_timeout_secs())
+            });
+        if lease.phase == "reserved"
+            && !image_waiting
+            && age(now, lease.reserved_at).is_some_and(|a| a > 120)
+        {
             alert("reservation_stalled", &lease.id);
         }
         if lease.create_uncertain || lease.registration_uncertain {
@@ -277,14 +299,62 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         if lease.issue.as_deref().is_some_and(|i| {
             !matches!(
                 i,
-                "guest_booting" | "guest_readiness_unavailable" | "demand_revalidation_pending"
+                "guest_booting"
+                    | "guest_readiness_unavailable"
+                    | "demand_revalidation_pending"
+                    | "image_pulling"
             )
         }) {
             alert("lease_issue", &lease.id);
         }
     }
     let mut hosts = Vec::new();
+    let mut images = Vec::new();
     if let Some(config) = inventory {
+        for profile in config.profiles.iter().filter(|p| p.image.is_some()) {
+            let Some(digest) = profile.image_digest() else {
+                continue;
+            };
+            for host in config
+                .hosts
+                .iter()
+                .filter(|host| profile.hosts.contains(&host.id))
+            {
+                let Some(observation) =
+                    store.observation_value(&format!("image:{}:{}", host.id, profile.id))?
+                else {
+                    continue;
+                };
+                if observation["digest"].as_str() != Some(digest) {
+                    continue;
+                }
+                let Some(state) = observation["state"].as_str() else {
+                    continue;
+                };
+                let observed_at = observation["observed_at"].as_i64().unwrap_or(0);
+                let started_at = observation["started_at"].as_i64();
+                let target = format!("{}:{}", host.id, profile.id);
+                if state == "failed" {
+                    alert("image_missing", &target);
+                } else if state == "pulling"
+                    && started_at.is_some_and(|started| {
+                        age(now, Some(started))
+                            .is_some_and(|age| age > i64::from(profile.image_timeout_secs() + 60))
+                    })
+                {
+                    alert("image_pull_stuck", &target);
+                }
+                images.push(ImageStatus {
+                    host: host.id.clone(),
+                    profile: profile.id.clone(),
+                    digest: digest.to_owned(),
+                    trust_policy: profile.image_trust.clone(),
+                    state: state.to_owned(),
+                    code: observation["code"].as_str().map(str::to_owned),
+                    observed_at,
+                });
+            }
+        }
         for host in config.hosts {
             let reachable = fresh_reachability_from(&monitor, &host.id, now);
             let drained = store.drained(&host.id)?;
@@ -374,6 +444,12 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
             })),
         ),
     ]);
+    let image_pull_seconds = timing(
+        leases
+            .iter()
+            .filter_map(|lease| lease.image_pull_seconds)
+            .collect(),
+    );
     Ok(Report {
         observed_at: now,
         status: if alerts.is_empty() { "ok" } else { "degraded" },
@@ -393,6 +469,8 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         warm_pool_target,
         hosts,
         timings,
+        images,
+        image_pull_seconds,
     })
 }
 
@@ -533,6 +611,44 @@ pub fn metrics(report: &Report) -> String {
             ),
         ] {
             add(name, "gauge", format!("{name}{{{labels}}} {value}"));
+        }
+    }
+    for image in &report.images {
+        let present = u64::from(image.state == "present");
+        let labels = format!(
+            "host={},profile={},digest={}",
+            label(&image.host),
+            label(&image.profile),
+            label(&image.digest)
+        );
+        add(
+            "runner_fleet_image_present",
+            "gauge",
+            format!("runner_fleet_image_present{{{labels}}} {present}"),
+        );
+    }
+    let image_pull = &report.image_pull_seconds;
+    let family = "runner_fleet_image_pull_seconds";
+    add(
+        family,
+        "summary",
+        format!("{family}_count {}", image_pull.count),
+    );
+    add(
+        family,
+        "summary",
+        format!("{family}_sum {}", image_pull.sum_seconds),
+    );
+    if image_pull.count > 0 {
+        for (quantile, value) in [
+            ("0.5", image_pull.p50_seconds),
+            ("0.95", image_pull.p95_seconds),
+        ] {
+            add(
+                family,
+                "summary",
+                format!("{family}{{quantile=\"{quantile}\"}} {value}"),
+            );
         }
     }
     for (stage, timing) in &report.timings {

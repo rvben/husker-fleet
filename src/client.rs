@@ -2110,7 +2110,7 @@ pub fn schema() -> Value {
         {"name": "profile", "type": "string", "description": "Profile it was leased from"},
         {"name": "state", "type": "string", "description": "queued, starting, ready, ending or ended; commands and files need ready"},
         {"name": "outcome", "type": "string", "description": "Once ending: released, expired, preempted, drained, sandbox_vm_stopped, sandbox_vm_replaced or failed"},
-        {"name": "failure", "type": "string", "description": "With outcome failed: create_rejected, image_check_failed, boot_timed_out or provisioning_failed"},
+        {"name": "failure", "type": "string", "description": "With outcome failed: create_rejected, image_check_failed, boot_timed_out, image_digest_mismatch, image_manifest_invalid, image_trust_denied, image_pull_failed, image_unavailable, image_pull_timed_out or provisioning_failed"},
         {"name": "created_at", "type": "integer", "description": "Unix seconds"},
         {"name": "expires_at", "type": "integer", "description": "Unix seconds at which it ends unless renewed or released; known once placed on a host"},
         {"name": "conditions", "type": "array", "description": "Scheduled and Ready conditions with status (True/False), reason, message and last_transition_at"},

@@ -289,10 +289,23 @@ A failed sandbox carries a `failure` code:
 | `create_rejected` | The host refused to create the guest, for example a network mode it does not offer. |
 | `image_check_failed` | The guest booted, but its image lacks the marker, the user or a required program. |
 | `boot_timed_out` | The guest did not become ready in time. |
+| `image_digest_mismatch` | The pulled boot bundle did not match its pinned digest or file digests. |
+| `image_manifest_invalid` | The boot bundle manifest was missing, malformed or an unsupported schema. |
+| `image_trust_denied` | The worker trust policy rejected the image or policy is unavailable. |
+| `image_pull_failed` | Registry authentication failed, the repository or digest was not found, or the image pull failed terminally. |
+| `image_unavailable` | The worker image API was missing or unavailable, the reference, authentication or route was refused, or create found the image absent. |
+| `image_pull_timed_out` | Image pull or policy verification exceeded `image_pull_timeout_secs`. |
 | `provisioning_failed` | Anything else; the operator's `status` output has the lease. |
 
-The first three are the operator's to fix: retrying with a new key meets the
-same result until the profile, image or host changes.
+The first three and `image_digest_mismatch`, `image_manifest_invalid`,
+`image_trust_denied` and `image_pull_failed` need an operator fix (profile,
+worker configuration, credentials or image state); retrying with a new key
+meets the same result until that changes. `image_unavailable` covers both
+worker/profile configuration problems (missing image API, refused reference,
+authentication or route) and transient worker state such as an image absent at
+create after a prune race or repeated status 404 after restart: fix the
+configuration if it persists, otherwise retry. `image_pull_timed_out` may
+succeed on a new attempt if the pull completes within the budget.
 
 ## The client commands
 

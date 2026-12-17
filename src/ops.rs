@@ -1,6 +1,11 @@
 //! Operational ergonomics: `doctor` diagnostics and `image build` helper.
 
-use crate::{config::Config, display, ports::HttpBackend, store::Store};
+use crate::{
+    config::{Architecture, Config},
+    display,
+    ports::HttpBackend,
+    store::Store,
+};
 use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as DigestContext, SHA256};
 use serde::Serialize;
@@ -479,6 +484,273 @@ pub fn image_build(args: &ImageBuildArgs) -> Result<String> {
     ))
 }
 
+const EMPTY_CONFIG_DIGEST: &str =
+    "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+const BUNDLE_LAYER_MEDIA_TYPE: &str = "application/vnd.husker.boot-bundle.v1.tar";
+const BUNDLE_ARTIFACT_TYPE: &str = "application/vnd.husker.boot-bundle.v1+json";
+
+#[derive(Serialize)]
+struct BundleFile {
+    path: String,
+    digest: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct BootManifest {
+    schema: u32,
+    os: &'static str,
+    architecture: &'static str,
+    rootfs: BundleFile,
+    kernel: BundleFile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initrd: Option<BundleFile>,
+    marker: String,
+}
+
+#[derive(Serialize)]
+struct OciDescriptor {
+    #[serde(rename = "mediaType")]
+    media_type: String,
+    digest: String,
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct OciManifest {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(rename = "mediaType")]
+    media_type: &'static str,
+    #[serde(rename = "artifactType")]
+    artifact_type: &'static str,
+    config: OciDescriptor,
+    layers: Vec<OciDescriptor>,
+}
+
+pub struct ImageBundleArgs {
+    pub rootfs: PathBuf,
+    pub kernel: PathBuf,
+    pub initrd: Option<PathBuf>,
+    pub marker: String,
+    pub arch: Architecture,
+    pub output: PathBuf,
+    pub oci_manifest: PathBuf,
+    pub reference: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn bundle_file(name: &str, path: &Path) -> Result<BundleFile> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("missing bundle input {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "bundle input must be a regular file: {}",
+        path.display()
+    );
+    ensure!(
+        meta.len() > 0 && meta.len() < 8 * 1024 * 1024 * 1024,
+        "bundle input must be smaller than 8 GiB (ustar limit): {}",
+        path.display()
+    );
+    Ok(BundleFile {
+        path: name.to_owned(),
+        digest: format!("sha256:{}", sha256_file(path)?),
+        size_bytes: meta.len(),
+    })
+}
+
+fn tar_octal(field: &mut [u8], value: u64, digits: usize) -> Result<()> {
+    let text = format!("{value:0digits$o}");
+    ensure!(text.len() <= digits, "tar field overflow");
+    field[..digits].copy_from_slice(text.as_bytes());
+    field[digits] = 0;
+    Ok(())
+}
+
+fn tar_header(name: &str, size: u64) -> Result<[u8; 512]> {
+    ensure!(
+        !name.is_empty() && name.len() <= 100 && !name.contains('\0'),
+        "invalid tar entry name"
+    );
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    tar_octal(&mut header[124..136], size, 11)?;
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+    let text = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(text.as_bytes());
+    Ok(header)
+}
+
+fn write_tar_entry(
+    out: &mut File,
+    name: &str,
+    size: u64,
+    mut write_body: impl FnMut(&mut File) -> Result<()>,
+) -> Result<()> {
+    out.write_all(&tar_header(name, size)?)?;
+    write_body(out)?;
+    let pad = (512 - (size % 512)) % 512;
+    if pad > 0 {
+        out.write_all(&vec![0u8; pad as usize])?;
+    }
+    Ok(())
+}
+
+fn write_atomic_new(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    ensure!(
+        !path.exists() && !path.is_symlink(),
+        "output must not exist: {}",
+        path.display()
+    );
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure!(
+        parent.is_dir(),
+        "output parent directory does not exist: {}",
+        parent.display()
+    );
+    let mut temp = tempfile::Builder::new()
+        .prefix(".husker-bundle.")
+        .tempfile_in(parent)?;
+    write(temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    std::fs::hard_link(temp.path(), path).context("output already exists")?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub fn image_bundle(args: &ImageBundleArgs) -> Result<String> {
+    ensure!(
+        crate::config::valid_image_repository(&args.reference) && args.reference.contains('/'),
+        "reference must be a lowercase registry/repository without a digest or scheme"
+    );
+    ensure!(
+        crate::config::identifier(&args.marker),
+        "invalid image marker"
+    );
+    ensure!(
+        args.output != args.oci_manifest,
+        "layer output and OCI manifest output must differ"
+    );
+    let rootfs = bundle_file("disk/rootfs.ext4", &args.rootfs)?;
+    let kernel = bundle_file("boot/vmlinux", &args.kernel)?;
+    let initrd = args
+        .initrd
+        .as_ref()
+        .map(|path| bundle_file("boot/initramfs", path))
+        .transpose()?;
+    let architecture = match args.arch {
+        Architecture::X64 => "x64",
+        Architecture::Arm64 => "arm64",
+    };
+    let manifest = BootManifest {
+        schema: 1,
+        os: "linux",
+        architecture,
+        rootfs,
+        kernel,
+        initrd,
+        marker: args.marker.clone(),
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+    write_atomic_new(&args.output, |out| {
+        write_tar_entry(out, "manifest.json", manifest_bytes.len() as u64, |out| {
+            out.write_all(&manifest_bytes)?;
+            Ok(())
+        })?;
+        enter_file(
+            out,
+            "disk/rootfs.ext4",
+            &args.rootfs,
+            manifest.rootfs.size_bytes,
+        )?;
+        enter_file(
+            out,
+            "boot/vmlinux",
+            &args.kernel,
+            manifest.kernel.size_bytes,
+        )?;
+        if let (Some(initrd), Some(input)) = (&manifest.initrd, &args.initrd) {
+            enter_file(out, "boot/initramfs", input, initrd.size_bytes)?;
+        }
+        out.write_all(&[0u8; 1024])?;
+        Ok(())
+    })?;
+    let layer_digest = format!("sha256:{}", sha256_file(&args.output)?);
+    let layer_size = std::fs::metadata(&args.output)?.len();
+    let oci = OciManifest {
+        schema_version: 2,
+        media_type: "application/vnd.oci.image.manifest.v1+json",
+        artifact_type: BUNDLE_ARTIFACT_TYPE,
+        config: OciDescriptor {
+            media_type: "application/vnd.oci.empty.v1+json".into(),
+            digest: EMPTY_CONFIG_DIGEST.into(),
+            size: 2,
+        },
+        layers: vec![OciDescriptor {
+            media_type: BUNDLE_LAYER_MEDIA_TYPE.into(),
+            digest: layer_digest.clone(),
+            size: layer_size,
+        }],
+    };
+    let oci_bytes = serde_json::to_vec(&oci)?;
+    let manifest_digest = sha256_hex(&oci_bytes);
+    if let Err(error) = write_atomic_new(&args.oci_manifest, |out| {
+        out.write_all(&oci_bytes)?;
+        Ok(())
+    }) {
+        let _ = std::fs::remove_file(&args.output);
+        return Err(error);
+    }
+    let image = format!("oci://{}@sha256:{}", args.reference, manifest_digest);
+    #[derive(Serialize)]
+    struct Snippet {
+        image: String,
+    }
+    let snippet = toml::to_string_pretty(&Snippet { image })?;
+    let heading = if display::use_color() {
+        "\x1b[1mHUSKER FLEET · IMAGE BUNDLE\x1b[0m"
+    } else {
+        "HUSKER FLEET · IMAGE BUNDLE"
+    };
+    Ok(format!(
+        "{heading}\nLayer: {}\n  digest: {layer_digest}\n  size: {layer_size}\nOCI manifest: {}\n  manifest digest: sha256:{manifest_digest}\n\nReady-to-paste profile field:\n\n{snippet}",
+        args.output.display(),
+        args.oci_manifest.display()
+    ))
+}
+
+fn enter_file(out: &mut File, name: &str, path: &Path, expected_size: u64) -> Result<()> {
+    write_tar_entry(out, name, expected_size, |out| {
+        let mut input = File::open(path)?;
+        let copied = std::io::copy(&mut input, out)?;
+        ensure!(
+            copied == expected_size,
+            "bundle input changed while reading: {}",
+            path.display()
+        );
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +793,12 @@ memory_mib = 4096
         );
         let _cfg = Config::parse(&full)?;
         Ok(())
+    }
+
+    #[test]
+    fn tar_header_accepts_largest_ustar_size_and_rejects_eight_gib() {
+        assert!(tar_header("disk/rootfs.ext4", (8 << 30) - 1).is_ok());
+        assert!(tar_header("disk/rootfs.ext4", 8 << 30).is_err());
     }
 
     #[tokio::test]

@@ -101,6 +101,29 @@ remaining leases on that worker once the deadline passes (outcome `drained`);
 a plain `drain` clears any deadline. `resume` clears drain, circuit and
 quarantine state.
 
+Linux profiles can replace `rootfs`/`kernel`/`initrd` with a digest-pinned
+`image = "oci://registry/repo@sha256:..."` boot bundle (or an unsigned
+`https://origin/path@sha256:...` archive, which cannot use `image_trust`),
+optional `image_trust = "production"` worker policy and
+`image_pull_timeout_secs` (30..=3600, default 300). The controller calls `POST /v1/images/ensure`
+before creating a VM, polls `GET /v1/images/{digest}` at most once per
+second, retries retryable worker failures with backoff, fails with bounded
+`image_*` codes on terminal/policy/timeout errors, and passes
+`image_digest`/`trust_policy` on VM creation. Warm leases wait the same way
+without holding boot timeouts. Probe checks `capabilities.images == 1`, the
+image routes in OpenAPI, `CreateVmRequest.image_digest`/`trust_policy`, and
+`GET /v1/image-policies` for required profile policies. Build a deterministic
+boot bundle tar and OCI manifest with `husker-fleet image bundle --rootfs ...
+--kernel ... [--initrd ...] --marker ... --output bundle.tar --oci-manifest
+bundle.oci.json --reference registry/repo`; it prints the pinned profile
+`image` field and manifest digest. Operators can inspect caches with
+`image status` (GET-only, paginated with a 10,000-entry safety cap), pre-pull
+or recover failed state with `image ensure --profile P [--host H] [--retry]
+--live`, and plan or delete unused images with `image prune --host H [--live]`
+(the keep set includes configured profile digests and live leases on that
+host; default is dry-run). Image health appears as `runner_fleet_image_present`
+gauges and `image_missing`/`image_pull_stuck` alerts.
+
 `describe LEASE_ID` and `describe HOST --host` report conditions
 (`Scheduled`/`Ready` on leases, `Ready`/`Schedulable` on hosts), and the same
 conditions appear in `status --json`, `explain`, `health` and the Sandbox API.
@@ -144,10 +167,13 @@ husker-fleet --config fleet.toml onboard --id linux-extra \
 ```
 
 Fleet reads health, the API schema and VM inventory. It checks the required
-VM lifecycle operations and reports optional daemon and sandbox capabilities
-plus the worker OpenAPI `info.version` as `api_version` when advertised
-(informational; compatibility stays capability-based). Missing daemon flags
-are null. Supply `--arch` when a Linux daemon omits
+VM lifecycle operations and reports optional daemon, sandbox and image
+capabilities plus the worker OpenAPI `info.version` as `api_version` when
+advertised (informational; compatibility stays capability-based). For hosts
+serving image profiles it also requires the image store routes, worker
+`capabilities.images == 1`, `CreateVmRequest.image_digest`/`trust_policy`,
+and reports `image_policies`/`image_policy_missing` from
+`GET /v1/image-policies`. Missing daemon flags are null. Supply `--arch` when a Linux daemon omits
 architecture. Apple VZ requires arm64 and Hyper-V requires x64.
 Omit `--json` to print just the proposed `[[hosts]]` block. The command
 does not edit inventory or allocate VMs. Review the block, add it to
