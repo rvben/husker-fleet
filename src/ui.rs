@@ -77,13 +77,37 @@ struct HostMeta {
     slots: u32,
     cpus: u32,
     memory_mib: u32,
+    labels: std::collections::BTreeMap<String, String>,
+    taints: Vec<crate::config::Taint>,
+}
+
+#[derive(Serialize)]
+struct LeaseView {
+    #[serde(flatten)]
+    lease: crate::store::Lease,
+    conditions: Vec<crate::conditions::Condition>,
 }
 
 #[derive(Serialize)]
 struct Snapshot {
     health: health::Report,
-    leases: Vec<crate::store::Lease>,
+    leases: Vec<LeaseView>,
     hosts: Vec<HostMeta>,
+    audit: Vec<serde_json::Value>,
+}
+
+fn record_audit(store: &Store, action: &str, detail: serde_json::Value) {
+    let mut entry = json!({
+        "audit": action,
+        "at": chrono::Utc::now().timestamp(),
+        "actor": "ui",
+    });
+    if let (Some(target), serde_json::Value::Object(detail)) = (entry.as_object_mut(), detail) {
+        target.extend(detail);
+    }
+    if store.record_audit(&entry).is_err() {
+        eprintln!("audit_write_failed");
+    }
 }
 
 fn derive_session_cookie(token: &str) -> String {
@@ -128,6 +152,10 @@ fn load_snapshot(state: &Path, config: Option<&Path>) -> Result<Snapshot> {
         .all()?
         .into_iter()
         .filter(|l| !l.terminal() || l.finished_at.is_none_or(|t| t >= cutoff))
+        .map(|lease| LeaseView {
+            conditions: crate::conditions::lease_conditions(&lease, now),
+            lease,
+        })
         .collect();
     let hosts = load_inventory(state, config)
         .map(|cfg| {
@@ -140,14 +168,18 @@ fn load_snapshot(state: &Path, config: Option<&Path>) -> Result<Snapshot> {
                     slots: h.slots,
                     cpus: h.cpus,
                     memory_mib: h.memory_mib,
+                    labels: h.labels,
+                    taints: h.taints,
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let audit = store.audit_log(100)?;
     Ok(Snapshot {
         health: report,
         leases,
         hosts,
+        audit,
     })
 }
 
@@ -538,6 +570,11 @@ async fn set_drain(svc: Arc<UiService>, host: String, drained: bool) -> Response
             store.resume(&host)
         };
         result.map_err(|_| StatusCode::BAD_REQUEST)?;
+        record_audit(
+            &store,
+            if drained { "drain" } else { "resume" },
+            json!({"host": host}),
+        );
         notify::wake(&state);
         Ok(())
     })
@@ -566,6 +603,7 @@ async fn api_cancel(State(svc): State<Arc<UiService>>, UrlPath(id): UrlPath<Stri
     match tokio::task::spawn_blocking(move || -> Result<()> {
         let mut store = Store::open(&state)?;
         store.cancel(&id)?;
+        record_audit(&store, "cancel", json!({"lease": id}));
         notify::wake(&state);
         Ok(())
     })

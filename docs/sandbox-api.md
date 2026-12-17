@@ -367,7 +367,10 @@ prints them together with operator mutations such as `enqueue`, `submit`,
 `husker-fleet describe ID` prints a lease with its conditions, placement and
 timestamps; `describe HOST --host` prints a host's budgets, labels, taints,
 drain, quarantine and circuit state with `Ready` and `Schedulable`
-conditions.
+conditions. Mission Control's Activity view shows the same recent audit
+entries, host blades display labels, taints, quarantine and drain deadlines,
+and the lease inspector shows conditions. Draining, resuming and cancelling
+from the UI or TUI also record audit entries with actor `ui` or `tui`.
 
 ## Trust and limits
 

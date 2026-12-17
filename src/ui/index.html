@@ -63,6 +63,13 @@
             <span>Health &amp; Alerts</span>
             <span class="nav-count nav-count-alert" id="nav-alert-count">0</span>
           </button>
+          <button class="nav-item" data-view="audit" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 8v4l3 2" />
+              <circle cx="12" cy="12" r="9" />
+            </svg>
+            <span>Activity</span>
+          </button>
           <button class="nav-item" data-view="metrics" type="button">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
@@ -254,6 +261,29 @@
               <tbody id="timings-tbody"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- VIEW: AUDIT ACTIVITY -->
+      <section class="view" id="view-audit">
+        <div class="section-head">
+          <h1>Audit Activity</h1>
+          <div class="section-meta" id="audit-summary">Recent mutations</div>
+        </div>
+        <div class="panel table-panel">
+          <table class="data-table" aria-label="Recent audit entries">
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Action</th>
+                <th>Actor</th>
+                <th>Target</th>
+                <th>Result</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
         </div>
       </section>
 

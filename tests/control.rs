@@ -374,6 +374,113 @@ fn verified_restore_creates_private_state_and_refuses_unsafe_sources() {
 }
 
 #[test]
+fn quotas_and_spread_work_together_across_hosts() {
+    let mut config = example();
+    config.hosts[0].slots = 2;
+    let mut second = config.hosts[0].clone();
+    second.id = "linux-two".into();
+    second.url = "http://127.0.0.1:27778".into();
+    config.hosts.push(second);
+    let mut profile = sandbox_profile(&mut config);
+    profile.id = "spread-box".into();
+    profile.hosts = vec!["linux-pilot".into(), "linux-two".into()];
+    profile.spread = true;
+    profile.cpus = 1;
+    profile.memory_mib = 512;
+    config.profiles = vec![profile.clone()];
+    let mut spread_client = client(vec!["spread-box"], 2);
+    spread_client.max_cpus = Some(2);
+    spread_client.max_memory_mib = Some(1024);
+    let mut store = Store::memory().unwrap();
+    let first = store.sandbox(&profile, &spread_client, "one").unwrap();
+    let second = store.sandbox(&profile, &spread_client, "two").unwrap();
+    let refused = store
+        .sandbox(&profile, &spread_client, "three")
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<SandboxRefusal>(),
+        Some(&SandboxRefusal::Quota)
+    );
+    store.admit(&config, NOW).unwrap();
+    let a = store.lease(&first.id).unwrap().unwrap();
+    let b = store.lease(&second.id).unwrap().unwrap();
+    let host_a = a.host.expect("first placed").id;
+    let host_b = b.host.expect("second placed").id;
+    assert_ne!(
+        host_a, host_b,
+        "spread places each owner lease on another host"
+    );
+    assert_eq!(a.phase, "reserved");
+    assert_eq!(b.phase, "reserved");
+    assert_eq!(
+        store.audit_log(10).unwrap().len(),
+        0,
+        "quota refusal and admission leave no implicit audit entries"
+    );
+}
+
+#[test]
+fn backup_under_concurrent_writes_restores_a_consistent_snapshot() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let live = root.path().join("live");
+    let store = Store::init(&live)?;
+    let config = example();
+    let profile = config.profiles[0].clone();
+    let writer_state = live.clone();
+    let writer_profile = profile.clone();
+    let writer = std::thread::spawn(move || -> anyhow::Result<()> {
+        let mut writer_store = Store::open(&writer_state)?;
+        for index in 0..40 {
+            writer_store.enqueue(&writer_profile, &format!("load-{index}"))?;
+            writer_store.record_audit(&json!({
+                "audit": "enqueue",
+                "at": NOW + index,
+                "lease": index,
+            }))?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(())
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while store.all()?.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "concurrent writer made no progress"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let backup = root.path().join("backup");
+    store.backup(&backup)?;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("writer thread panicked"))??;
+    let restored_dir = root.path().join("restored");
+    Store::restore(&backup, &restored_dir)?;
+    let restored = Store::open(&restored_dir)?;
+    let live_leases = store.all()?;
+    let snapshot_leases = restored.all()?;
+    assert!(!snapshot_leases.is_empty());
+    assert!(snapshot_leases.len() <= live_leases.len());
+    let live_ids: std::collections::HashSet<_> =
+        live_leases.iter().map(|lease| lease.id.clone()).collect();
+    assert!(
+        snapshot_leases
+            .iter()
+            .all(|lease| live_ids.contains(&lease.id))
+    );
+    let live_audit = store.audit_log(1000)?;
+    let restored_audit = restored.audit_log(1000)?;
+    assert!(
+        restored_audit
+            .iter()
+            .all(|entry| live_audit.contains(entry))
+    );
+    assert_eq!(live_leases.len(), 40);
+    assert_eq!(live_audit.len(), 40);
+    Ok(())
+}
+
+#[test]
 fn resume_lifts_drain_deadline_circuit_and_quarantine_together() {
     let store = Store::memory().unwrap();
     store

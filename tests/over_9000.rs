@@ -490,7 +490,12 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
     let state_dir = dir.path().join("state");
     let mut store = Store::init(&state_dir).unwrap();
     let p = sandbox_profile("agent-box", vec!["h1"], 0, 75);
-    let cfg = two_host_config(vec![p.clone()]);
+    let mut cfg = two_host_config(vec![p.clone()]);
+    cfg.hosts[0].labels.insert("zone".into(), "east".into());
+    cfg.hosts[0].taints.push(husker_fleet::config::Taint {
+        key: "gpu".into(),
+        value: Some("a100".into()),
+    });
     store
         .observation(
             "controller:last_valid_inventory",
@@ -591,7 +596,12 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
         .await
         .unwrap();
     assert_eq!(snap["leases"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["leases"][0]["conditions"][0]["type"], "Scheduled");
+    assert_eq!(snap["leases"][0]["conditions"][1]["reason"], "Queued");
     assert_eq!(snap["hosts"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["hosts"][0]["labels"]["zone"], "east");
+    assert_eq!(snap["hosts"][0]["taints"][0]["key"], "gpu");
+    assert!(snap["audit"].is_array());
 
     let metrics = http
         .get(format!("{base}/metrics"))
@@ -621,12 +631,30 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
     );
     {
         let store = Store::open(&state_dir).unwrap();
+        store
+            .drain_with_deadline("h1", true, Some(1_800_000_000))
+            .unwrap();
+        let report = health::report(&store, 1_700_000_000).unwrap();
+        assert_eq!(report.hosts[0].drain_deadline, Some(1_800_000_000));
         for n in 0..5 {
             let _ = store.record_host_failure("h1", 1000 + n).unwrap();
         }
         assert!(store.quarantined("h1").unwrap());
         assert!(store.host_circuit_open("h1", 1010).unwrap());
     }
+    let quarantined: Value = http
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quarantined["health"]["hosts"][0]["quarantined"], true);
+    assert_eq!(
+        quarantined["health"]["hosts"][0]["conditions"][1]["reason"],
+        "Quarantined"
+    );
 
     let res = http
         .post(format!("{base}/api/hosts/h1/resume"))
@@ -661,6 +689,32 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
             .unwrap()
             .cancelled
     );
+    {
+        let store = Store::open_read_only(&state_dir).unwrap();
+        let entries = store.audit_log(10).unwrap();
+        let actions: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["audit"].as_str().unwrap())
+            .collect();
+        assert_eq!(actions, ["drain", "resume", "cancel"]);
+        assert!(entries.iter().all(|entry| entry["actor"] == "ui"));
+    }
+    let after: Value = http
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snapshot_actions: Vec<_> = after["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["audit"].as_str().unwrap())
+        .collect();
+    assert!(snapshot_actions.contains(&"resume"));
+    assert!(snapshot_actions.contains(&"cancel"));
 
     server.abort();
 }
@@ -6040,6 +6094,77 @@ async fn preemption_uses_the_waiting_requests_own_priority_not_an_alternative() 
     assert_eq!(
         ctrl.store.lease(&request.id).unwrap().unwrap().phase,
         "queued"
+    );
+}
+
+#[tokio::test]
+async fn preemption_picks_the_fewest_lowest_priority_victims_across_hosts() {
+    let batch_h1 = sandbox_profile("batch-h1", vec!["h1"], 0, 30);
+    let batch_h2 = sandbox_profile("batch-h2", vec!["h2"], 0, 10);
+    let urgent = sandbox_profile("urgent", vec!["h1", "h2"], 0, 90);
+    let mut cfg = two_host_config(vec![batch_h1.clone(), batch_h2.clone(), urgent.clone()]);
+    cfg.hosts[0].slots = 2;
+    cfg.hosts[0].cpus = 4;
+    cfg.hosts[0].memory_mib = 4096;
+    cfg.hosts[1].slots = 1;
+    cfg.hosts[1].cpus = 4;
+    cfg.hosts[1].memory_mib = 4096;
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let h1_client = sandbox_client("batch-h1", vec!["batch-h1"]);
+    let h2_client = sandbox_client("batch-h2", vec!["batch-h2"]);
+    let urgent_client = sandbox_client("urgent", vec!["urgent"]);
+    let h1_a = ctrl.store.sandbox(&batch_h1, &h1_client, "h1-a").unwrap();
+    let h1_b = ctrl.store.sandbox(&batch_h1, &h1_client, "h1-b").unwrap();
+    let h2_a = ctrl.store.sandbox(&batch_h2, &h2_client, "h2-a").unwrap();
+    for step in 0..3 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    for lease in [&h1_a, &h1_b, &h2_a] {
+        assert_eq!(
+            ctrl.store.lease(&lease.id).unwrap().unwrap().phase,
+            "running"
+        );
+    }
+    let request = ctrl.store.sandbox(&urgent, &urgent_client, "now").unwrap();
+    ctrl.tick(&cfg, now + 3).await.unwrap();
+    assert!(
+        !ctrl.store.lease(&h1_a.id).unwrap().unwrap().cancelled,
+        "freeing both h1 slots is not the smallest victim plan"
+    );
+    assert!(!ctrl.store.lease(&h1_b.id).unwrap().unwrap().cancelled);
+    let victim = ctrl.store.lease(&h2_a.id).unwrap().unwrap();
+    assert!(victim.cancelled);
+    assert_eq!(victim.stop_reason.as_deref(), Some("preempted"));
+    assert_eq!(
+        ctrl.store.lease(&request.id).unwrap().unwrap().phase,
+        "queued"
+    );
+    for step in 4..8 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    let placed = ctrl.store.lease(&request.id).unwrap().unwrap();
+    assert_eq!(placed.phase, "running");
+    assert_eq!(placed.host.unwrap().id, "h2");
+    assert_eq!(
+        ctrl.store
+            .lease(&h2_a.id)
+            .unwrap()
+            .unwrap()
+            .outcome
+            .as_deref(),
+        Some("preempted")
+    );
+    assert_eq!(
+        ctrl.store.lease(&h1_a.id).unwrap().unwrap().phase,
+        "running"
+    );
+    assert_eq!(
+        ctrl.store.lease(&h1_b.id).unwrap().unwrap().phase,
+        "running"
     );
 }
 

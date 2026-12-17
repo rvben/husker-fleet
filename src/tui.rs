@@ -326,7 +326,9 @@ pub fn render_frame(
             let selected = state.focus_hosts && selected_host_idx == Some(idx);
             let prefix = if selected { "\x1b[7m" } else { "" };
             let suffix = if selected { "\x1b[0m" } else { "" };
-            let state_tag = if host.circuit_open {
+            let state_tag = if host.quarantined {
+                "\x1b[31mQUARANT \x1b[0m"
+            } else if host.circuit_open {
                 "\x1b[31mCIRCUIT \x1b[0m"
             } else if host.drained {
                 "\x1b[33mDRAINED \x1b[0m"
@@ -358,6 +360,44 @@ pub fn render_frame(
         }
     }
 
+    if state.focus_hosts
+        && let Some(host) = selected_host_idx.and_then(|index| report.hosts.get(index))
+    {
+        let labels = host
+            .labels
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .chain(host.taints.iter().map(|taint| match &taint.value {
+                Some(value) => format!("taint:{}={value}", taint.key),
+                None => format!("taint:{}", taint.key),
+            }))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let conditions = host
+            .conditions
+            .iter()
+            .map(|condition| {
+                format!(
+                    "{}={}/{}",
+                    condition.kind, condition.status, condition.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let deadline = host
+            .drain_deadline
+            .map(|at| format!(" drain_deadline={at}"))
+            .unwrap_or_default();
+        let details = format!(
+            "labels/taints: {}  conditions: {conditions}{deadline}",
+            if labels.is_empty() { "-" } else { &labels }
+        );
+        lines.push(format!(
+            "   \x1b[2m{}\x1b[0m",
+            trim_cell(&details, inner_w.saturating_sub(3))
+        ));
+    }
+
     lines.push(format!(" {rule}"));
 
     let lease_heading = if !state.focus_hosts {
@@ -384,7 +424,8 @@ pub fn render_frame(
     } else {
         (report.alerts.len().min(3)) + 2
     };
-    let reserved_footer = 3 + alert_rows;
+    let lease_detail_rows = usize::from(!state.focus_hosts && selected_lease_idx.is_some());
+    let reserved_footer = 3 + alert_rows + lease_detail_rows;
     let max_lease_rows = height.saturating_sub(lines.len() + reserved_footer).max(3);
 
     if visible.is_empty() {
@@ -427,6 +468,32 @@ pub fn render_frame(
                 trim_cell(detail, inner_w.saturating_sub(74).max(12)),
             ));
         }
+        if !state.focus_hosts
+            && let Some(lease) = selected_lease_idx.and_then(|index| visible.get(index))
+        {
+            let conditions = crate::conditions::lease_conditions(lease, now)
+                .iter()
+                .map(|condition| {
+                    format!(
+                        "{}={}/{}",
+                        condition.kind, condition.status, condition.reason
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let stop = lease
+                .stop_reason
+                .as_deref()
+                .map(|reason| format!(" stop_reason={reason}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "   \x1b[2m{}\x1b[0m",
+                trim_cell(
+                    &format!("conditions: {conditions}{stop}"),
+                    inner_w.saturating_sub(3)
+                )
+            ));
+        }
     }
 
     while lines.len() + reserved_footer < height {
@@ -453,7 +520,11 @@ pub fn render_frame(
             ),
             PendingConfirm::DrainHost { host, drain } => format!(
                 "Confirm {} host {host}? Press [y] to confirm or any other key to abort.",
-                if *drain { "drain" } else { "resume" }
+                if *drain {
+                    "drain"
+                } else {
+                    "resume (lifts drain, circuit and quarantine)"
+                }
             ),
         };
         lines.push(format!(" \x1b[1;33m{prompt}\x1b[0m"));
@@ -485,6 +556,27 @@ fn trim_cell(s: &str, max: usize) -> String {
     }
 }
 
+fn host_toggle(host: &health::Capacity) -> PendingConfirm {
+    PendingConfirm::DrainHost {
+        host: host.host.clone(),
+        drain: !(host.drained || host.quarantined),
+    }
+}
+
+fn record_audit(store: &Store, action: &str, detail: serde_json::Value) {
+    let mut entry = serde_json::json!({
+        "audit": action,
+        "at": chrono::Utc::now().timestamp(),
+        "actor": "tui",
+    });
+    if let (Some(target), serde_json::Value::Object(detail)) = (entry.as_object_mut(), detail) {
+        target.extend(detail);
+    }
+    if store.record_audit(&entry).is_err() {
+        eprintln!("audit_write_failed");
+    }
+}
+
 fn apply_pending_confirm(state_dir: &Path, pending: PendingConfirm, key: Key) -> String {
     if !matches!(key, Key::Char(b'y' | b'Y')) {
         return "Action aborted.".to_owned();
@@ -495,6 +587,7 @@ fn apply_pending_confirm(state_dir: &Path, pending: PendingConfirm, key: Key) ->
                 if let Err(err) = rw.cancel(&pending_id) {
                     format!("cancel failed: {err}")
                 } else {
+                    record_audit(&rw, "cancel", serde_json::json!({"lease": &pending_id}));
                     notify::wake(state_dir);
                     format!("Cancellation requested for {}", short_id(&pending_id))
                 }
@@ -511,6 +604,11 @@ fn apply_pending_confirm(state_dir: &Path, pending: PendingConfirm, key: Key) ->
                 if let Err(err) = result {
                     format!("drain failed: {err}")
                 } else {
+                    record_audit(
+                        &rw,
+                        if drain { "drain" } else { "resume" },
+                        serde_json::json!({"host": &host}),
+                    );
                     notify::wake(state_dir);
                     format!("{} host {host}", if drain { "Drained" } else { "Resumed" })
                 }
@@ -595,10 +693,7 @@ pub fn run(state_dir: &Path) -> Result<()> {
                 }
                 Key::Char(b'd' | b'D') => {
                     if let Some(host) = cur_host_idx.and_then(|i| report.hosts.get(i)) {
-                        tui.pending_confirm = Some(PendingConfirm::DrainHost {
-                            host: host.host.clone(),
-                            drain: !host.drained,
-                        });
+                        tui.pending_confirm = Some(host_toggle(host));
                     }
                 }
                 Key::Char(b'c' | b'C') => {
@@ -653,6 +748,7 @@ mod tests {
         );
         assert_eq!(msg, "Action aborted.");
         assert!(!Store::open_read_only(&state_dir)?.drained("h1")?);
+        assert!(Store::open_read_only(&state_dir)?.audit_log(10)?.is_empty());
 
         // Pressing 'y' drains the host.
         let msg = apply_pending_confirm(
@@ -677,6 +773,21 @@ mod tests {
         );
         assert!(msg.contains("Resumed host h1"));
         assert!(!Store::open_read_only(&state_dir)?.drained("h1")?);
+        let config = crate::config::Config::parse(include_str!("../fleet.example.toml"))?;
+        let lease = Store::open(&state_dir)?.enqueue(&config.profiles[0], "cancel-me")?;
+        let msg = apply_pending_confirm(
+            &state_dir,
+            PendingConfirm::CancelLease(lease.id),
+            Key::Char(b'y'),
+        );
+        assert!(msg.contains("Cancellation requested"));
+        let entries = Store::open_read_only(&state_dir)?.audit_log(10)?;
+        let actions: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["audit"].as_str().expect("audit action"))
+            .collect();
+        assert_eq!(actions, ["drain", "resume", "cancel"]);
+        assert!(entries.iter().all(|entry| entry["actor"] == "tui"));
 
         // Frame renders drain confirmation prompt clearly.
         let store = Store::open_read_only(&state_dir)?;
@@ -690,6 +801,76 @@ mod tests {
         };
         let frame = render_frame(&report, &[], &mut tui, 1_700_000_000, 100, 24);
         assert!(frame.contains("Confirm drain host h1?"));
+        Ok(())
+    }
+
+    #[test]
+    fn quarantined_host_toggle_resumes_and_audits_resume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state_dir = dir.path().join("state");
+        let store = Store::init(&state_dir)?;
+        let config = crate::config::Config::parse(include_str!("../fleet.example.toml"))?;
+        store.observation(
+            "controller:last_valid_inventory",
+            &serde_json::to_value(&config)?,
+        )?;
+        for n in 0..5 {
+            let _ = store.record_host_failure(&config.hosts[0].id, 100 + n)?;
+        }
+        assert!(store.quarantined(&config.hosts[0].id)?);
+        let report = health::report(&store, 1_700_000_000)?;
+        let pending = host_toggle(&report.hosts[0]);
+        let PendingConfirm::DrainHost { host, drain } = pending.clone() else {
+            panic!("host toggle must produce a drain/resume confirmation");
+        };
+        assert_eq!(host, config.hosts[0].id);
+        assert!(!drain, "a quarantined host must offer resume, not drain");
+        drop(store);
+        let msg = apply_pending_confirm(&state_dir, pending, Key::Char(b'y'));
+        assert!(msg.contains("Resumed host"));
+        let store = Store::open_read_only(&state_dir)?;
+        assert!(!store.quarantined(&config.hosts[0].id)?);
+        let entries = store.audit_log(10)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["audit"], "resume");
+        assert_eq!(entries[0]["actor"], "tui");
+        Ok(())
+    }
+
+    #[test]
+    fn frame_surfaces_quarantine_labels_and_lease_conditions() -> Result<()> {
+        let mut config = crate::config::Config::parse(include_str!("../fleet.example.toml"))?;
+        config.hosts[0].labels.insert("zone".into(), "east".into());
+        config.hosts[0].taints.push(crate::config::Taint {
+            key: "gpu".into(),
+            value: Some("a100".into()),
+        });
+        let mut store = Store::memory()?;
+        store.observation(
+            "controller:last_valid_inventory",
+            &serde_json::to_value(&config)?,
+        )?;
+        for n in 0..5 {
+            let _ = store.record_host_failure(&config.hosts[0].id, 100 + n)?;
+        }
+        store.drain_with_deadline(&config.hosts[0].id, true, Some(500))?;
+        store.enqueue(&config.profiles[0], "conditions")?;
+        let report = health::report(&store, 1_700_000_000)?;
+        let leases = store.all()?;
+        let mut hosts = TuiState {
+            focus_hosts: true,
+            ..Default::default()
+        };
+        let frame = render_frame(&report, &leases, &mut hosts, 1_700_000_000, 160, 30);
+        assert!(frame.contains("QUARANT"));
+        assert!(frame.contains("zone=east"));
+        assert!(frame.contains("taint:gpu=a100"));
+        assert!(frame.contains("Schedulable=False/Quarantined"));
+        assert!(frame.contains("drain_deadline=500"));
+        let mut leases_view = TuiState::default();
+        let frame = render_frame(&report, &leases, &mut leases_view, 1_700_000_000, 160, 30);
+        assert!(frame.contains("conditions: Scheduled=False/Queued"));
+        assert!(frame.contains("Ready=False/Queued"));
         Ok(())
     }
 

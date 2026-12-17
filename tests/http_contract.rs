@@ -407,7 +407,7 @@ async fn real_http_adapters_complete_a_single_use_lifecycle_against_local_protoc
             .unwrap()
             .requests
             .iter()
-            .all(|(_, path, _)| !path.contains("999"))
+            .all(|(_, path, _)| !path.contains("/actions/runners/999"))
     );
     server.abort();
     let _ = server.await;

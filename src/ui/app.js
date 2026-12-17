@@ -150,15 +150,31 @@
           const platform = meta ? `${meta.backend} · ${meta.architecture}` : "worker";
           const held = leases.filter((l) => l.host && l.host.id === h.host);
 
-          const statusBadge = h.circuit_open
-            ? `<span class="badge badge-err">Circuit Open</span>`
-            : h.drained
-              ? `<span class="badge badge-warn">Drained</span>`
-              : h.reachable === true
-                ? `<span class="badge badge-ok">Online</span>`
-                : h.reachable === false
-                  ? `<span class="badge badge-err">Offline</span>`
-                  : `<span class="badge badge-muted">Pending</span>`;
+          const schedulable = (h.conditions || []).find((c) => c.type === "Schedulable");
+          const statusTitle = schedulable ? `${schedulable.reason}: ${schedulable.message}` : "";
+          const drainDeadline = h.drain_deadline
+            ? ` · ${new Date(h.drain_deadline * 1000).toISOString().slice(5, 16).replace("T", " ")} UTC`
+            : "";
+          const statusBadge = h.quarantined
+            ? `<span class="badge badge-err" title="${esc(statusTitle)}">Quarantined</span>`
+            : h.circuit_open
+              ? `<span class="badge badge-err" title="${esc(statusTitle)}">Circuit Open</span>`
+              : h.drained
+                ? `<span class="badge badge-warn" title="${esc(statusTitle)}">Drained${esc(drainDeadline)}</span>`
+                : h.reachable === true
+                  ? `<span class="badge badge-ok" title="${esc(statusTitle)}">Online</span>`
+                  : h.reachable === false
+                    ? `<span class="badge badge-err" title="${esc(statusTitle)}">Offline</span>`
+                    : `<span class="badge badge-muted" title="${esc(statusTitle)}">Pending</span>`;
+          const tags = [];
+          if (meta) {
+            for (const [key, value] of Object.entries(meta.labels || {})) {
+              tags.push(`<span class="badge badge-muted">${esc(key)}=${esc(value)}</span>`);
+            }
+            for (const taint of meta.taints || []) {
+              tags.push(`<span class="badge badge-warn">taint:${esc(taint.key)}${taint.value ? `=${esc(taint.value)}` : ""}</span>`);
+            }
+          }
 
           const slotBlocks = [];
           for (let i = 0; i < Math.max(h.slots_total, held.length); i++) {
@@ -184,8 +200,8 @@
               </div>`;
           };
 
-          const actionBtn = h.drained
-            ? `<button class="btn btn-secondary btn-sm" data-host-resume="${esc(h.host)}" data-host-action="${esc(h.host)}" type="button">Resume</button>`
+          const actionBtn = (h.drained || h.quarantined)
+            ? `<button class="btn btn-secondary btn-sm" data-host-resume="${esc(h.host)}" data-host-action="${esc(h.host)}" type="button">${h.quarantined ? "Lift quarantine" : "Resume"}</button>`
             : `<button class="btn btn-secondary btn-sm" data-host-drain="${esc(h.host)}" data-host-action="${esc(h.host)}" type="button">Drain</button>`;
 
           return `
@@ -200,6 +216,7 @@
                   ${actionBtn}
                 </div>
               </div>
+              ${tags.length ? `<div class="host-tags">${tags.join("")}</div>` : ""}
               <div class="slot-strip" aria-label="Slot allocation">${slotBlocks.join("")}</div>
               <div class="host-bars">
                 ${bar("Slots", h.slots_used, h.slots_total)}
@@ -425,7 +442,11 @@
     host_inventory_unavailable: "Check worker connectivity and credentials.",
     untracked_fleet_vm: "Reconcile the worker inventory with the ledger.",
     drained: "Check the drain before returning this worker to service.",
+    quarantined: "Lift the quarantine with Resume after fixing the worker.",
     circuit_open: "Check worker failures before retrying.",
+    host_label_mismatch: "Check the host labels against the profile host_selector.",
+    tainted: "Add a matching toleration or remove the host taint.",
+    owner_spread: "Another eligible worker is free of this owner's leases.",
     memory_backoff: "The worker refused memory. Wait for backoff or reduce the request.",
     insufficient_memory: "Review memory requests and available capacity.",
     insufficient_cpu: "Review CPU requests and available capacity.",
@@ -476,9 +497,17 @@
       ${hints.map(hint => `<p>${esc(hint)}</p>`).join("")}`;
   }
 
+  function conditionsSummary(lease) {
+    const list = lease.conditions || [];
+    return list.length
+      ? list.map((c) => `${c.type}: ${c.status} (${c.reason})`).join(" · ")
+      : "-";
+  }
+
   function drawerFields(lease) {
     return [
       ["phase", "Phase", lease.phase],
+      ["conditions", "Conditions", conditionsSummary(lease)],
       ["host", "Host", lease.host ? `${lease.host.id} (${lease.host.backend})` : "unplaced"],
       ["placement", "Placement", placementSummary(lease)],
       ["key", "Key", lease.key],
@@ -551,6 +580,36 @@
     $("#drawer-backdrop")?.setAttribute("aria-hidden", "true");
   }
 
+  function renderAudit(snap) {
+    const tbody = $("#audit-tbody");
+    if (!tbody) return;
+    const entries = [...(snap.audit || [])].reverse();
+    const summary = $("#audit-summary");
+    if (entries.length === 0) {
+      summary.textContent = "No audited mutations yet";
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">API, CLI, UI and TUI mutations appear here in the ledger audit log.</td></tr>`;
+      return;
+    }
+    summary.textContent = `${entries.length} recent entries · newest first`;
+    const core = new Set(["audit", "at", "actor", "client", "result", "profile", "key", "lease", "sandbox", "host"]);
+    tbody.innerHTML = entries.map((entry) => {
+      const stamp = entry.at > 0 ? new Date(entry.at * 1000).toISOString().slice(5, 19).replace("T", " ") : "n/a";
+      const target = entry.sandbox || entry.lease || entry.host || entry.profile || "-";
+      const detail = Object.entries(entry)
+        .filter(([key]) => !core.has(key))
+        .map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`)
+        .join(" ");
+      return `<tr>
+        <td class="mono col-nowrap">${esc(stamp)}</td>
+        <td class="col-nowrap"><strong>${esc(entry.audit || "-")}</strong></td>
+        <td class="col-nowrap">${esc(entry.actor || entry.client || "-")}</td>
+        <td class="mono col-nowrap">${esc(target)}</td>
+        <td class="col-nowrap">${esc(entry.result || "ok")}</td>
+        <td class="col-detail" title="${esc(detail)}">${esc(detail || "-")}</td>
+      </tr>`;
+    }).join("");
+  }
+
   function renderAll() {
     if (!state.snapshot) return;
     renderTopbar(state.snapshot);
@@ -558,6 +617,7 @@
     renderSwimlanes(state.snapshot);
     renderLeases(state.snapshot);
     renderAlerts(state.snapshot);
+    renderAudit(state.snapshot);
     if (state.selectedLeaseId) openDrawer(state.selectedLeaseId);
   }
 

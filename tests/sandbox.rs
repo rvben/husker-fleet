@@ -1420,6 +1420,63 @@ async fn sandbox_quotas_and_conditions_share_the_api_contract() {
 }
 
 #[tokio::test]
+async fn api_ledger_audit_flushes_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let config = dir.path().join("fleet.toml");
+    let cfg = inventory("http://127.0.0.1:9");
+    std::fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+    Store::init(&state).unwrap();
+    let backend = HttpBackend::with_secret_source("http://127.0.0.1:9", secret).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server_state = state.clone();
+    let server_config = config.clone();
+    let server = tokio::spawn(async move {
+        api::serve_on_listener(
+            listener,
+            backend,
+            &server_state,
+            &server_config,
+            Some(shutdown_rx),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+    let created: Value = http
+        .post(format!("{base}/v1/sandboxes"))
+        .bearer_auth(AGENTS)
+        .json(&json!({"profile": "agent-box", "key": "audit-live"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let released = http
+        .delete(format!("{base}/v1/sandboxes/{id}"))
+        .bearer_auth(AGENTS)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(released.status(), StatusCode::OK);
+    shutdown_tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+    let store = Store::open_read_only(&state).unwrap();
+    let entries = store.audit_log(100).unwrap();
+    let actions: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["sandbox"].as_str() == Some(id.as_str()))
+        .map(|entry| entry["audit"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["create", "release"]);
+}
+
+#[tokio::test]
 async fn the_controller_ticks_early_only_while_standalone_work_moves() {
     use husker_fleet::controller::tick_due;
     use std::time::Duration;

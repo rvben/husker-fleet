@@ -51,6 +51,10 @@ pub struct Capacity {
     pub cpus_total: u32,
     pub memory_mib_used: u64,
     pub memory_mib_total: u32,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub taints: Vec<crate::config::Taint>,
     pub conditions: Vec<crate::conditions::Condition>,
 }
 
@@ -317,6 +321,8 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
                 cpus_total: host.cpus,
                 memory_mib_used: held.iter().map(|l| u64::from(l.profile.memory_mib)).sum(),
                 memory_mib_total: host.memory_mib,
+                labels: host.labels.clone(),
+                taints: host.taints.clone(),
                 conditions: crate::conditions::host_conditions(
                     reachable,
                     drained,
