@@ -39,6 +39,10 @@ pub struct Capacity {
     pub host: String,
     pub drained: bool,
     #[serde(default)]
+    pub quarantined: bool,
+    #[serde(default)]
+    pub drain_deadline: Option<i64>,
+    #[serde(default)]
     pub circuit_open: bool,
     pub reachable: Option<bool>,
     pub slots_used: usize,
@@ -47,6 +51,7 @@ pub struct Capacity {
     pub cpus_total: u32,
     pub memory_mib_used: u64,
     pub memory_mib_total: u32,
+    pub conditions: Vec<crate::conditions::Condition>,
 }
 
 #[derive(Default, Serialize)]
@@ -81,6 +86,24 @@ pub(crate) fn timing(mut samples: Vec<u64>) -> Timing {
 
 pub fn report(store: &Store, now: i64) -> Result<Report> {
     store.consistent_read(|store| build_report(store, now))
+}
+
+fn fresh_reachability_from(monitor: &Value, host: &str, now: i64) -> Option<bool> {
+    let cadence = monitor["monitor:controller"]["interval_secs"]
+        .as_i64()
+        .unwrap_or(5)
+        .clamp(1, 300);
+    let observation = &monitor[format!("monitor:host:{host}")];
+    let fresh = age(now, observation["observed_at"].as_i64())
+        .is_some_and(|a| a <= 120.max(cadence * 2 + 30));
+    fresh.then(|| observation["reachable"].as_bool()).flatten()
+}
+
+/// The latest fresh host reachability observation, using the same freshness
+/// window as `health::report`.
+pub fn fresh_reachability(store: &Store, host: &str, now: i64) -> Result<Option<bool>> {
+    let monitor = store.observations_with_prefix("monitor:")?;
+    Ok(fresh_reachability_from(&monitor, host, now))
 }
 
 fn build_report(store: &Store, now: i64) -> Result<Report> {
@@ -259,13 +282,15 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
     let mut hosts = Vec::new();
     if let Some(config) = inventory {
         for host in config.hosts {
-            let observation = &monitor[format!("monitor:host:{}", host.id)];
-            let fresh = age(now, observation["observed_at"].as_i64())
-                .is_some_and(|a| a <= 120.max(cadence * 2 + 30));
-            let reachable = fresh.then(|| observation["reachable"].as_bool()).flatten();
+            let reachable = fresh_reachability_from(&monitor, &host.id, now);
             let drained = store.drained(&host.id)?;
+            let quarantined = store.quarantined(&host.id)?;
+            let drain_deadline = store.drain_deadline(&host.id)?;
             let circuit_open = store.host_circuit_open(&host.id, now)?;
-            if !drained {
+            if quarantined {
+                alert("host_quarantined", &host.id);
+            }
+            if !drained && !quarantined {
                 if circuit_open {
                     alert("host_circuit_open", &host.id);
                 }
@@ -282,6 +307,8 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
             let capacity = Capacity {
                 host: host.id.clone(),
                 drained,
+                quarantined,
+                drain_deadline,
                 circuit_open,
                 reachable,
                 slots_used: held.len(),
@@ -290,6 +317,12 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
                 cpus_total: host.cpus,
                 memory_mib_used: held.iter().map(|l| u64::from(l.profile.memory_mib)).sum(),
                 memory_mib_total: host.memory_mib,
+                conditions: crate::conditions::host_conditions(
+                    reachable,
+                    drained,
+                    quarantined,
+                    circuit_open,
+                ),
             };
             if capacity.slots_used > capacity.slots_total as usize
                 || capacity.cpus_used > u64::from(capacity.cpus_total)
@@ -479,6 +512,7 @@ pub fn metrics(report: &Report) -> String {
                 u64::from(host.memory_mib_total),
             ),
             ("runner_fleet_host_drained", u64::from(host.drained)),
+            ("runner_fleet_host_quarantined", u64::from(host.quarantined)),
             (
                 "runner_fleet_host_circuit_open",
                 u64::from(host.circuit_open),

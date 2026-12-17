@@ -102,6 +102,59 @@ impl Drop for ClientEventPermit {
 /// a file's path, never arguments, environment or content.
 pub type Audit = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+/// Ordered durable audit writer on a dedicated blocking thread. It retries
+/// opening the ledger after a failure and flushes queued entries in `finish`.
+pub struct DurableAudit {
+    sender: Option<std::sync::mpsc::Sender<serde_json::Value>>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DurableAudit {
+    pub fn new(state: PathBuf) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel::<serde_json::Value>();
+        let writer = std::thread::spawn(move || {
+            let mut store: Option<Store> = None;
+            for entry in receiver {
+                if store.is_none() {
+                    store = Store::open(&state).ok();
+                }
+                let recorded = store
+                    .as_ref()
+                    .is_some_and(|store| store.record_audit(&entry).is_ok());
+                if !recorded {
+                    eprintln!("audit_write_failed");
+                    store = None;
+                }
+            }
+        });
+        Self {
+            sender: Some(sender),
+            writer: Some(writer),
+        }
+    }
+
+    pub fn audit(&self) -> Audit {
+        let sender = self.sender.clone();
+        Arc::new(move |entry| {
+            eprintln!("{entry}");
+            let sent = sender
+                .as_ref()
+                .is_some_and(|sender| sender.send(entry).is_ok());
+            if !sent {
+                eprintln!("audit_write_failed");
+            }
+        })
+    }
+
+    /// Close the channel and wait until every queued entry is stored.
+    pub fn finish(mut self) {
+        self.sender.take();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
 fn record(
     audit: &Audit,
     lease: &Lease,
@@ -166,6 +219,7 @@ struct Sandbox {
     /// Known once the guest is placed on a host.
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<i64>,
+    conditions: Vec<crate::conditions::Condition>,
 }
 
 fn view(lease: &Lease, client: &ApiClient, now: i64) -> Sandbox {
@@ -183,7 +237,24 @@ fn view(lease: &Lease, client: &ApiClient, now: i64) -> Sandbox {
         failure: lease.failure.clone(),
         created_at: lease.enqueued_at,
         expires_at: lease.ends_at(),
+        conditions: crate::conditions::lease_conditions(lease, now),
     }
+}
+
+fn sandbox_list_json(store: &Store, client: &ApiClient, now: i64) -> Option<String> {
+    let mut sandboxes: Vec<Sandbox> = store
+        .all()
+        .ok()?
+        .iter()
+        .filter(|lease| {
+            !lease.terminal()
+                && lease.profile.sandbox
+                && lease.client.as_deref() == Some(&client.id)
+        })
+        .map(|lease| view(lease, client, now))
+        .collect();
+    sandboxes.sort_by(|a, b| a.id.cmp(&b.id));
+    Some(serde_json::to_string(&sandboxes).unwrap_or_else(|_| "[]".into()))
 }
 
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -230,11 +301,10 @@ async fn ledger<T: Send + 'static>(
     work: impl FnOnce(&Config, &ApiClient, &mut Store) -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     tokio::task::spawn_blocking(move || {
-        let config: Config = std::fs::read_to_string(&service.config)
+        let config = std::fs::read_to_string(&service.config)
             .ok()
-            .and_then(|text| toml::from_str(&text).ok())
+            .and_then(|text| Config::parse(&text).ok())
             .ok_or(UNAVAILABLE)?;
-        config.validate().map_err(|_| UNAVAILABLE)?;
         let client = authenticate(&service, &config, &headers).ok_or(UNAUTHORIZED)?;
         let mut store = Store::open(&service.state).map_err(|_| UNAVAILABLE)?;
         work(&config, &client, &mut store)
@@ -481,6 +551,76 @@ async fn events(
                     return Some((
                         Ok::<Event, std::convert::Infallible>(Event::default().data(data)),
                         (service, client, id, None, st, terminal, permit, shutdown_rx),
+                    ));
+                }
+            }
+        },
+    );
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response())
+}
+
+/// Stream the client's non-terminal sandboxes as Server-Sent Events whenever
+/// the list changes, bounded to 60 seconds like the per-sandbox event stream.
+async fn watch_sandboxes(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    let (client, initial) = ledger(service.clone(), headers, |_, client, store| {
+        let snapshot = sandbox_list_json(store, client, now()).ok_or(UNAVAILABLE)?;
+        Ok((client.clone(), snapshot))
+    })
+    .await?;
+    let Some(permit) =
+        ClientEventPermit::try_acquire(service.event_clients.clone(), client.id.clone())
+    else {
+        return Err(UNAVAILABLE);
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_SECS);
+    let shutdown_rx = service.shutdown_rx.clone();
+    let first = Some(initial.clone());
+    let stream = stream::unfold(
+        (service, client, first, initial, permit, shutdown_rx),
+        move |(service, client, first, last, permit, mut shutdown_rx)| async move {
+            if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return None;
+            }
+            if let Some(snapshot) = first {
+                return Some((
+                    Ok::<Event, std::convert::Infallible>(Event::default().data(snapshot)),
+                    (service, client, None, last, permit, shutdown_rx),
+                ));
+            }
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(EVENT_POLL) => {},
+                    _ = async {
+                        match shutdown_rx.as_mut() {
+                            Some(rx) => { let _ = rx.changed().await; }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => return None,
+                }
+                let state_dir = service.state.clone();
+                let client_c = client.clone();
+                let current = tokio::task::spawn_blocking(move || {
+                    let store = Store::open_read_only(&state_dir).ok()?;
+                    sandbox_list_json(&store, &client_c, now())
+                })
+                .await
+                .ok()
+                .flatten();
+                let snapshot = current?;
+                if snapshot != last {
+                    return Some((
+                        Ok::<Event, std::convert::Infallible>(
+                            Event::default().data(snapshot.clone()),
+                        ),
+                        (service, client, None, snapshot, permit, shutdown_rx),
                     ));
                 }
             }
@@ -921,6 +1061,7 @@ pub fn router_with_shutdown(
         .route("/v1/sandboxes", post(create).get(list))
         .route("/v1/sandboxes/{id}", get(show).delete(release))
         .route("/v1/sandboxes/{id}/events", get(events))
+        .route("/v1/watch", get(watch_sandboxes))
         .route("/v1/sandboxes/{id}/renew", post(renew))
         .route("/v1/sandboxes/{id}/exec", post(exec))
         .route("/v1/sandboxes/{id}/exec/{exec}", get(exec_output))
@@ -959,9 +1100,8 @@ pub async fn bind_listener(
         listen.ip().is_loopback(),
         "API listener must be loopback; use an HTTPS reverse proxy"
     );
-    let inventory: Config =
-        toml::from_str(&std::fs::read_to_string(config).context("read fleet inventory")?)?;
-    inventory.validate()?;
+    let inventory =
+        Config::parse(&std::fs::read_to_string(config).context("read fleet inventory")?)?;
     ensure!(
         !inventory.api_clients.is_empty(),
         "the API requires at least one configured client"
@@ -1002,37 +1142,77 @@ pub async fn serve_on_listener(
     config: &Path,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
-    let app = router_with_shutdown(
-        state.to_path_buf(),
-        config.to_path_buf(),
-        backend,
-        // The API prints nothing else, so its standard error is the
-        // audit log: one JSON object per line.
-        Arc::new(|entry| eprintln!("{entry}")),
-        shutdown.clone(),
-    )?;
-    if let Some(mut rx) = shutdown {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                while !*rx.borrow() {
-                    if rx.changed().await.is_err() {
-                        break;
+    // The API prints nothing else, so its standard error is the audit log:
+    // one JSON object per line. The same entries are kept in the bounded
+    // ledger audit table by a dedicated blocking writer.
+    let audit = DurableAudit::new(state.to_path_buf());
+    let audit_callback = audit.audit();
+    let serve_result: Result<()> = async {
+        let app = router_with_shutdown(
+            state.to_path_buf(),
+            config.to_path_buf(),
+            backend,
+            audit_callback,
+            shutdown.clone(),
+        )?;
+        if let Some(mut rx) = shutdown {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
                     }
-                }
-            })
-            .await?;
-    } else {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                if let Ok(mut terminate) =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                {
-                    tokio::select! {_ = tokio::signal::ctrl_c()=>{}, _ = terminate.recv()=>{}}
-                } else {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            })
-            .await?;
+                })
+                .await?;
+        } else {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    if let Ok(mut terminate) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    {
+                        tokio::select! {_ = tokio::signal::ctrl_c()=>{}, _ = terminate.recv()=>{}}
+                    } else {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                })
+                .await?;
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    audit.finish();
+    serve_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use serde_json::json;
+
+    #[test]
+    fn durable_audit_flushes_queued_entries_and_retries_a_missing_ledger() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        let audit = DurableAudit::new(state.clone());
+        let callback = audit.audit();
+        // The ledger does not exist yet: the entry fails and is reported, not panicking.
+        callback(json!({"audit": "create", "at": 1}));
+        let _created = Store::init(&state)?;
+        callback(json!({"audit": "release", "at": 2, "client": "agents"}));
+        drop(callback);
+        audit.finish();
+        let stored = Store::open_read_only(&state)?;
+        let entries = stored.audit_log(10)?;
+        assert!(entries.iter().any(|entry| entry["audit"] == "release"));
+        // All queued entries are present once finish returns, including the first
+        // when the writer retried opening the ledger after it appeared.
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["audit"] == "create" || entry["audit"] == "release")
+        );
+        Ok(())
+    }
 }

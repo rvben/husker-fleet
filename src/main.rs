@@ -48,12 +48,18 @@ enum Command {
         profile: String,
         #[arg(long)]
         key: String,
+        /// Validate and show the plan without writing the ledger.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Queue a command for a disposable Linux guest.
     Submit {
         profile: String,
         #[arg(long)]
         key: String,
+        /// Validate and show the plan without writing the ledger.
+        #[arg(long)]
+        dry_run: bool,
         /// Absolute guest executable and arguments, after --.
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
@@ -85,6 +91,18 @@ enum Command {
     Capacity,
     /// Explain scheduling decisions for a lease as JSON.
     Explain { id: String },
+    /// Describe a lease, or a host with --host, including conditions.
+    Describe {
+        id: String,
+        /// Describe a host from the inventory instead of a lease.
+        #[arg(long)]
+        host: bool,
+    },
+    /// Print durable API and operator audit entries oldest first as JSON.
+    Audit {
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
+        limit: u32,
+    },
     /// Print the durable queue and lifecycle observations as JSON.
     Status,
     /// Report discovery observations and outstanding cleanup issues.
@@ -100,6 +118,8 @@ enum Command {
     Metrics,
     /// Write an integrity-checked online ledger snapshot into a new private directory.
     Backup { destination: PathBuf },
+    /// Initialize a new private state directory from a verified backup directory.
+    Restore { source: PathBuf },
     /// Receive signed provider notifications on loopback; never allocates runners.
     Webhook {
         #[arg(long, default_value = "127.0.0.1:8787")]
@@ -139,8 +159,13 @@ enum Command {
         remote_requests_settled: bool,
     },
     /// Stop new admissions while allowing existing leases to finish.
-    Drain { host: String },
-    /// Allow new admissions on a drained host.
+    Drain {
+        host: String,
+        /// End remaining leases on this host once this many seconds have passed.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=86400))]
+        deadline_secs: Option<u32>,
+    },
+    /// Allow new admissions on a drained host and clear circuit and quarantine state.
     Resume { host: String },
     /// Perform one reconciliation tick. External mutations require --live.
     Tick {
@@ -275,10 +300,7 @@ impl BootTimeouts {
 }
 
 fn load(path: &std::path::Path) -> Result<Config> {
-    let config: Config =
-        toml::from_str(&std::fs::read_to_string(path).context("read fleet inventory")?)?;
-    config.validate()?;
-    Ok(config)
+    Config::parse(&std::fs::read_to_string(path).context("read fleet inventory")?)
 }
 
 fn runtime_inventory(config: Config, store: &Store, interval: u64) -> Result<Config> {
@@ -299,6 +321,70 @@ fn record_telemetry(store: &Store, key: &str, value: &serde_json::Value) {
     if store.observation(key, value).is_err() {
         eprintln!("telemetry_observation_write_failed");
     }
+}
+
+fn record_audit(store: &Store, action: &str, detail: serde_json::Value) {
+    let mut entry = serde_json::json!({
+        "audit": action,
+        "at": chrono::Utc::now().timestamp(),
+    });
+    if let (Some(target), serde_json::Value::Object(detail)) = (entry.as_object_mut(), detail) {
+        target.extend(detail);
+    }
+    if store.record_audit(&entry).is_err() {
+        eprintln!("audit_write_failed");
+    }
+}
+
+fn describe_lease(store: &Store, id: &str, now: i64) -> Result<serde_json::Value> {
+    let lease = store.lease(id)?.context("unknown lease")?;
+    let mut value = serde_json::to_value(&lease)?;
+    value["conditions"] =
+        serde_json::to_value(husker_fleet::conditions::lease_conditions(&lease, now))?;
+    Ok(value)
+}
+
+fn describe_host(config: &Config, store: &Store, id: &str, now: i64) -> Result<serde_json::Value> {
+    let host = config
+        .hosts
+        .iter()
+        .find(|h| h.id == id)
+        .context("unknown host")?;
+    let leases = store.all()?;
+    let held: Vec<_> = leases
+        .iter()
+        .filter(|l| !l.terminal() && l.host.as_ref().is_some_and(|h| h.id == host.id))
+        .collect();
+    let drained = store.drained(&host.id)?;
+    let quarantined = store.quarantined(&host.id)?;
+    let drain_deadline = store.drain_deadline(&host.id)?;
+    let circuit_open = store.host_circuit_open(&host.id, now)?;
+    let reachable = health::fresh_reachability(store, &host.id, now)?;
+    Ok(serde_json::json!({
+        "kind": "host",
+        "id": host.id,
+        "url": host.url,
+        "backend": host.backend,
+        "architecture": host.architecture,
+        "labels": host.labels,
+        "taints": host.taints,
+        "slots": host.slots,
+        "cpus": host.cpus,
+        "memory_mib": host.memory_mib,
+        "used": {
+            "slots": held.len(),
+            "cpus": held.iter().map(|l| l.profile.cpus).sum::<u32>(),
+            "memory_mib": held.iter().map(|l| l.profile.memory_mib).sum::<u32>(),
+            "leases": held.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
+        },
+        "drained": drained,
+        "quarantined": quarantined,
+        "drain_deadline": drain_deadline,
+        "circuit_open": circuit_open,
+        "circuit_failures": store.host_circuit_failures(&host.id)?,
+        "reachable": reachable,
+        "conditions": husker_fleet::conditions::host_conditions(reachable, drained, quarantined, circuit_open),
+    }))
 }
 
 fn failed_catalog(previous: Option<serde_json::Value>, now: i64) -> serde_json::Value {
@@ -450,6 +536,11 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Command::Init) {
         Store::init(&state)?;
         println!("Private state initialized. No external systems contacted.");
+        return Ok(());
+    }
+    if let Command::Restore { ref source } = cli.command {
+        Store::restore(source, &state)?;
+        println!("Restored verified private ledger. Credentials must be restored separately.");
         return Ok(());
     }
     if matches!(cli.command, Command::Top) {
@@ -674,7 +765,7 @@ async fn main() -> Result<()> {
         );
         return webhook::serve(&state, &cli.config, listen, secret_file, gitea_origin).await;
     }
-    let mut store = if matches!(
+    let read_only = matches!(
         cli.command,
         Command::Health { .. }
             | Command::Metrics
@@ -683,10 +774,15 @@ async fn main() -> Result<()> {
             | Command::Simulate { .. }
             | Command::Capacity
             | Command::Explain { .. }
+            | Command::Describe { .. }
+            | Command::Audit { .. }
             | Command::Status
             | Command::Backup { .. }
             | Command::JobResult { .. }
-    ) {
+            | Command::Enqueue { dry_run: true, .. }
+            | Command::Submit { dry_run: true, .. }
+    );
+    let mut store = if read_only {
         Store::open_read_only(&state)?
     } else {
         Store::open(&state)?
@@ -696,6 +792,7 @@ async fn main() -> Result<()> {
         | Command::Onboard(_)
         | Command::Probe
         | Command::Init
+        | Command::Restore { .. }
         | Command::Top
         | Command::Ui { .. }
         | Command::Up { .. }
@@ -754,26 +851,55 @@ async fn main() -> Result<()> {
         }
         Command::Explain { id } => {
             let lease = store.lease(&id)?.context("unknown lease")?;
+            let now = chrono::Utc::now().timestamp();
+            let conditions = husker_fleet::conditions::lease_conditions(&lease, now);
             let report = serde_json::json!({
                 "id": lease.id,
                 "profile": lease.profile.id,
                 "phase": lease.phase,
                 "requirements": lease.requirements,
-                "host": lease.host.map(|h| h.id),
+                "host": lease.host.as_ref().map(|h| h.id.clone()),
                 "placement": (!lease.placement.is_empty()).then_some(lease.placement),
                 "issue": lease.issue,
                 "enqueued_at":lease.enqueued_at, "failure":lease.failure,"failed_at":lease.failed_at,
                 "decisions":lease.decisions,"decisions_truncated":lease.decisions_truncated,
                 "image_verified_at":lease.image_verified_at,
                 "claimed_at": lease.claimed_at,
-                "reserved_at": lease.reserved_at
+                "reserved_at": lease.reserved_at,
+                "stop_reason": lease.stop_reason,
+                "conditions": conditions
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::Describe { id, host } => {
+            let now = chrono::Utc::now().timestamp();
+            let report = if host {
+                let config = load(&cli.config)?;
+                describe_host(&config, &store, &id, now)?
+            } else {
+                describe_lease(&store, &id, now)?
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Audit { limit } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.audit_log(limit as usize)?)?
+            );
+        }
         Command::Status => {
             let leases = store.all()?;
+            let now = chrono::Utc::now().timestamp();
             if cli.json || !display::stdout_is_tty() {
-                println!("{}", serde_json::to_string_pretty(&leases)?);
+                let mut value = serde_json::to_value(&leases)?;
+                if let Some(rows) = value.as_array_mut() {
+                    for (row, lease) in rows.iter_mut().zip(&leases) {
+                        row["conditions"] = serde_json::to_value(
+                            husker_fleet::conditions::lease_conditions(lease, now),
+                        )?;
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 print!(
                     "{}",
@@ -826,10 +952,14 @@ async fn main() -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&reports)?);
         }
-        Command::Enqueue { profile, key } => {
+        Command::Enqueue {
+            profile,
+            key,
+            dry_run,
+        } => {
             ensure!(
-                !key.starts_with("auto:") && !key.starts_with("warm:"),
-                "auto: and warm: request keys are reserved"
+                !key.starts_with("auto:"),
+                "auto: keys are reserved for automatic demand"
             );
             let config = load(&cli.config)?;
             let p = config
@@ -837,13 +967,26 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|p| p.id == profile)
                 .context("unknown profile")?;
-            let lease = store.enqueue(p, &key)?;
-            notify::wake(&state);
-            println!("{}", serde_json::to_string_pretty(&lease)?);
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&store.preview_enqueue(p, &key)?)?
+                );
+            } else {
+                let lease = store.enqueue(p, &key)?;
+                record_audit(
+                    &store,
+                    "enqueue",
+                    serde_json::json!({"profile": profile, "key": key, "lease": lease.id}),
+                );
+                notify::wake(&state);
+                println!("{}", serde_json::to_string_pretty(&lease)?);
+            }
         }
         Command::Submit {
             profile,
             key,
+            dry_run,
             command,
         } => {
             let config = load(&cli.config)?;
@@ -852,9 +995,21 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|p| p.id == profile)
                 .context("unknown profile")?;
-            let lease = store.submit(p, &key, &command)?;
-            notify::wake(&state);
-            println!("{}", serde_json::to_string_pretty(&lease)?);
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&store.preview_submit(p, &key, &command)?)?
+                );
+            } else {
+                let lease = store.submit(p, &key, &command)?;
+                record_audit(
+                    &store,
+                    "submit",
+                    serde_json::json!({"profile": profile, "key": key, "lease": lease.id}),
+                );
+                notify::wake(&state);
+                println!("{}", serde_json::to_string_pretty(&lease)?);
+            }
         }
         Command::JobResult { id } => {
             let result = store
@@ -864,6 +1019,7 @@ async fn main() -> Result<()> {
         }
         Command::Cancel { id } => {
             store.cancel(&id)?;
+            record_audit(&store, "cancel", serde_json::json!({"lease": id}));
             notify::wake(&state);
         }
         Command::Resolve {
@@ -883,18 +1039,33 @@ async fn main() -> Result<()> {
             controller
                 .resolve_ambiguity(&id, chrono::Utc::now().timestamp())
                 .await?;
+            record_audit(
+                &controller.store,
+                "resolve",
+                serde_json::json!({"lease": id}),
+            );
         }
-        Command::Drain { host } => {
+        Command::Drain {
+            host,
+            deadline_secs,
+        } => {
             let config = load(&cli.config)?;
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
-            store.drain(&host, true)?;
+            let deadline =
+                deadline_secs.map(|secs| chrono::Utc::now().timestamp() + i64::from(secs));
+            store.drain_with_deadline(&host, true, deadline)?;
+            record_audit(
+                &store,
+                "drain",
+                serde_json::json!({"host": host, "deadline_secs": deadline_secs}),
+            );
             notify::wake(&state);
         }
         Command::Resume { host } => {
             let config = load(&cli.config)?;
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
-            store.drain(&host, false)?;
-            store.clear_host_circuit(&host)?;
+            store.resume(&host)?;
+            record_audit(&store, "resume", serde_json::json!({"host": host}));
             notify::wake(&state);
         }
         Command::Tick {

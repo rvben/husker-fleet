@@ -81,11 +81,34 @@ The history shows worker exclusions, budget limits, fallback profiles and
 queue precedence when another reservation takes a slot. Image verification
 happens during guest preflight. Older leases may lack that observation.
 
+Workers can carry `labels` and hard `taints`; profiles choose workers with
+`host_selector` and `tolerations`. A profile with `spread = true` prefers a
+worker without another active lease of the same owner when one is available.
+Profiles may name a `priority_class` from `[priority_classes]` instead of a
+numeric `priority`.
+
 Real requests precede standby work. Fleet ranks requests by priority, then
 by the owner's active reservations, then arrival order. When several workers
 fit, Fleet tries to preserve capacity for queued requests pinned to one worker.
 It then minimizes the largest projected fraction of slots, CPUs or memory in
 use. Each `projected_load` pair gives that fraction's numerator and denominator.
+When a queued request still cannot fit, Fleet preempts idle standby VMs and
+then cancels claimed running sandboxes of strictly lower priority on a fitting
+healthy worker; their outcome is `preempted`. Host-attributable provisioning
+failures trip the temporary circuit breaker and five consecutive failures
+quarantine the worker until `resume`. `drain HOST --deadline-secs N` also ends
+remaining leases on that worker once the deadline passes (outcome `drained`);
+a plain `drain` clears any deadline. `resume` clears drain, circuit and
+quarantine state.
+
+`describe LEASE_ID` and `describe HOST --host` report conditions
+(`Scheduled`/`Ready` on leases, `Ready`/`Schedulable` on hosts), and the same
+conditions appear in `status --json`, `explain`, `health` and the Sandbox API.
+`enqueue` and `submit` accept `--dry-run` to validate a request without
+writing the ledger. `restore BACKUP_DIR` initializes a new private state
+directory from a verified `backup` snapshot, refusing existing destinations,
+symlinks, corrupt files and unknown schema versions. `audit` prints the
+bounded ledger audit log of API and operator mutations.
 
 For equal scores, Fleet compares median time from running through cleanup
 when each tied worker has at least three comparable completed direct jobs or
@@ -121,8 +144,10 @@ husker-fleet --config fleet.toml onboard --id linux-extra \
 ```
 
 Fleet reads health, the API schema and VM inventory. It checks the required
-VM lifecycle operations and reports optional daemon and sandbox capabilities.
-Missing daemon flags are null. Supply `--arch` when a Linux daemon omits
+VM lifecycle operations and reports optional daemon and sandbox capabilities
+plus the worker OpenAPI `info.version` as `api_version` when advertised
+(informational; compatibility stays capability-based). Missing daemon flags
+are null. Supply `--arch` when a Linux daemon omits
 architecture. Apple VZ requires arm64 and Hyper-V requires x64.
 Omit `--json` to print just the proposed `[[hosts]]` block. The command
 does not edit inventory or allocate VMs. Review the block, add it to
@@ -181,7 +206,7 @@ queue time saved and the worker's new wait percentiles. It changes no settings.
 
 ## Sandboxes and CI
 
-- **Linux sandboxes.** Configure a sandbox profile and an API client with a token, profile allowlist and lease quota. Run `husker-fleet api` and the live controller against the same inventory and ledger (or run `husker-fleet up --live` to launch controller, Sandbox API, Mission Control UI and `/metrics` together). Clients use `husker-fleet sandbox create`, `exec`, `cp` (files or directories with `--recursive`), `run` (one-liner create/sync/exec/pull/rm), `shell` and `rm`. Run `husker-fleet sandbox schema` for machine-readable commands and exit codes. Set `warm_pool = N` on a sandbox profile to keep pre-booted, preflight-verified standby VMs ready for sub-100ms leasing, and `priority = 0..100` to prioritize interactive workloads over batch CI. The API listens on loopback, so publish it through an HTTPS reverse proxy. The guest VM is the isolation boundary. [Sandbox API reference](docs/sandbox-api.md) · [Example inventory](fleet.example.toml)
+- **Linux sandboxes.** Configure a sandbox profile and an API client with a token, profile allowlist and lease quota (`max_sandboxes`, optional `max_cpus` and `max_memory_mib`). Run `husker-fleet api` and the live controller against the same inventory and ledger (or run `husker-fleet up --live` to launch controller, Sandbox API, Mission Control UI and `/metrics` together). Clients use `husker-fleet sandbox create`, `exec`, `cp` (files or directories with `--recursive`), `run` (one-liner create/sync/exec/pull/rm), `shell` and `rm`. Run `husker-fleet sandbox schema` for machine-readable commands and exit codes. Sandboxes expose `conditions`, `GET /v1/watch` streams list changes, and ended sandboxes can report `preempted` or `drained`. Set `warm_pool = N` on a sandbox profile to keep pre-booted, preflight-verified standby VMs ready for sub-100ms leasing, and `priority = 0..100` (or `priority_class`) to prioritize interactive workloads over batch CI. The API listens on loopback, so publish it through an HTTPS reverse proxy. The guest VM is the isolation boundary. [Sandbox API reference](docs/sandbox-api.md) · [Example inventory](fleet.example.toml)
 - **Built-in MCP server.** Run `husker-fleet mcp` (using `FLEET_API_URL` and `FLEET_API_TOKEN`) to expose sandbox creation, command execution, file read/write, renewal and teardown directly to AI coding agents over JSON-RPC 2.0 stdio.
 - **Mission Control Web UI, `top` TUI & rich CLI.** Run `husker-fleet --state "$state" --config fleet.toml ui` for a single-binary loopback web console (host rack allocation blades, real-time lifecycle swimlanes, slide-over lease inspector, drain/resume/cancel controls, Daylight/Night Ops themes, live SSE stream, and Prometheus `/metrics`), or `husker-fleet --state "$state" top` for an interactive terminal dashboard. On shared or multi-user hosts, set `HUSKER_FLEET_UI_TOKEN` in the UI process environment to require authentication (Bearer token or session cookie via `/api/auth`) for all API endpoints and `/metrics`. `status`, `health`, `probe` and `doctor` automatically format human-readable tables on a TTY and emit pure JSON when piped or given `--json`.
 - **Diagnostics & image preparation.** Run `husker-fleet --config fleet.toml --state "$state" doctor` for actionable checks across config, ledger permissions, tokens and worker health, and `husker-fleet image build` to verify/prepare an ext4 rootfs image and generate a ready-to-paste `[[profiles]]` snippet.

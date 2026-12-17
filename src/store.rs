@@ -78,6 +78,10 @@ pub struct Lease {
     /// When an API client claimed this lease from a pre-warmed standby pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<i64>,
+    /// Why the controller stopped this lease before its natural end:
+    /// `preempted` or `drained`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 /// Why a sandbox request was refused without changing the ledger.
@@ -92,7 +96,7 @@ impl std::fmt::Display for SandboxRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NoMatch => "no matching sandbox profile",
-            Self::Quota => "the client already holds its maximum number of sandboxes",
+            Self::Quota => "the client has reached its sandbox quota",
             Self::KeyConflict => "request key already used for a different profile",
         })
     }
@@ -282,6 +286,8 @@ impl Store {
                 delivery TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, received_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS webhook_hints (
                 repository TEXT PRIMARY KEY, generation INTEGER NOT NULL, pending_since INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS audit (
+                seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, entry TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS leases_unfinished ON leases (seq)
                 WHERE json_extract(payload,'$.phase') != 'finished';",
         )?;
@@ -359,13 +365,92 @@ impl Store {
         Ok(())
     }
 
+    /// Initialize a new private state directory from a verified backup directory.
+    /// Refuses an existing destination, symlinks, corrupt backups and unknown schemas.
+    pub fn restore(source: &Path, destination: &Path) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        ensure!(
+            destination.is_absolute(),
+            "restore destination must be absolute"
+        );
+        let source_meta = std::fs::symlink_metadata(source)
+            .context("backup directory must exist and not be a symlink")?;
+        ensure!(
+            source_meta.is_dir() && !source_meta.file_type().is_symlink(),
+            "backup directory must be a real directory"
+        );
+        let backup = source.join("fleet.sqlite3");
+        let backup_meta = std::fs::symlink_metadata(&backup).context("backup ledger is missing")?;
+        ensure!(
+            backup_meta.is_file() && backup_meta.permissions().mode() & 0o077 == 0,
+            "backup ledger must be a private regular file"
+        );
+        let source_conn =
+            Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String =
+            source_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(integrity == "ok", "backup integrity check failed");
+        let schema: String = source_conn
+            .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| {
+                r.get(0)
+            })
+            .context("backup ledger has no schema version")?;
+        ensure!(schema == "1", "unsupported backup schema version");
+        let instance: String = source_conn
+            .query_row("SELECT value FROM meta WHERE key='instance'", [], |r| {
+                r.get(0)
+            })
+            .context("backup ledger has no instance identity")?;
+        ensure!(
+            !instance.is_empty(),
+            "backup ledger has an empty instance identity"
+        );
+        drop(source_conn);
+        ensure!(!destination.exists(), "restore destination must not exist");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(destination)
+            .context("create private restore destination")?;
+        let partial = destination.join("fleet.sqlite3.partial");
+        let result = (|| -> Result<()> {
+            let mut src = File::open(&backup)?;
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&partial)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+            drop(dst);
+            std::fs::rename(&partial, destination.join("fleet.sqlite3"))?;
+            File::open(destination)?.sync_all()?;
+            let restored = Store::open_read_only(destination)?;
+            let restored_schema: String =
+                restored
+                    .conn
+                    .query_row("SELECT value FROM meta WHERE key='schema'", [], |r| {
+                        r.get(0)
+                    })?;
+            ensure!(restored_schema == "1", "restored schema mismatch");
+            let restored_instance: String = restored.conn.query_row(
+                "SELECT value FROM meta WHERE key='instance'",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(restored_instance == instance, "restored instance mismatch");
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
+            let _ = std::fs::remove_file(destination.join("fleet.sqlite3"));
+            let _ = std::fs::remove_dir(destination);
+        }
+        result
+    }
+
     pub fn enqueue(&mut self, profile: &Profile, key: &str) -> Result<Lease> {
         ensure!(!profile.direct, "use submit for direct job profiles");
-        ensure!(!profile.sandbox, "sandboxes are leased through the API");
-        ensure!(
-            !key.starts_with("warm:"),
-            "warm: keys are reserved for warm standby pools"
-        );
+        Self::check_enqueue_key(profile, key)?;
         self.enqueue_request(profile, key, None)
     }
 
@@ -499,30 +584,37 @@ impl Store {
         }
         let active = placement::active(&tx)?;
         let (profile, requirements) = match selection {
-            Selection::Named(profile) => (profile, None),
+            Selection::Named(profile) => {
+                if !quota_allows(&active, client, profile) {
+                    return Err(SandboxRefusal::Quota.into());
+                }
+                (profile, None)
+            }
             Selection::Matching(config, req) => {
                 let mut candidates = Vec::new();
+                let mut matched = false;
                 for p in &config.profiles {
                     if client.profiles.contains(&p.id) && req.matches(p) {
+                        matched = true;
+                        if !quota_allows(&active, client, p) {
+                            continue;
+                        }
                         let (availability, _) =
                             placement::availability(&tx, config, &active, p, now)?;
                         candidates.push(((availability, p.memory_mib, p.cpus, &p.id), p));
                     }
                 }
-                let (_, p) = candidates
-                    .into_iter()
-                    .min_by_key(|(rank, _)| *rank)
-                    .ok_or(SandboxRefusal::NoMatch)?;
+                let Some((_, p)) = candidates.into_iter().min_by_key(|(rank, _)| *rank) else {
+                    return Err(if matched {
+                        SandboxRefusal::Quota
+                    } else {
+                        SandboxRefusal::NoMatch
+                    }
+                    .into());
+                };
                 (p, Some(req))
             }
         };
-        let held = active
-            .iter()
-            .filter(|l| l.client.as_deref() == Some(&client.id))
-            .count();
-        if held >= client.max_sandboxes as usize {
-            return Err(SandboxRefusal::Quota.into());
-        }
         if let Some(mut lease) = placement::warm(&tx, &active, profile, now)?.cloned() {
             lease.requirements = requirements;
             // Preserve original `enqueued_at` and `running_since` so boot
@@ -558,12 +650,33 @@ impl Store {
         payload.map(|p| Ok(serde_json::from_str(&p)?)).transpose()
     }
 
-    pub fn submit(&mut self, profile: &Profile, key: &str, command: &[String]) -> Result<Lease> {
-        ensure!(profile.direct, "submit requires a direct job profile");
+    fn check_key_format(key: &str) -> Result<()> {
+        ensure!(
+            !key.is_empty() && key.len() <= 128 && !key.chars().any(char::is_control),
+            "request key must contain 1-128 printable characters"
+        );
+        Ok(())
+    }
+
+    fn check_enqueue_key(profile: &Profile, key: &str) -> Result<()> {
+        ensure!(!profile.direct, "use submit for direct job profiles");
+        ensure!(!profile.sandbox, "sandboxes are leased through the API");
+        ensure!(
+            !key.starts_with("warm:"),
+            "warm: keys are reserved for warm standby pools"
+        );
+        Self::check_key_format(key)
+    }
+
+    fn check_request_key(key: &str) -> Result<()> {
         ensure!(
             !key.starts_with("auto:") && !key.starts_with("warm:"),
             "auto: and warm: keys are reserved"
         );
+        Self::check_key_format(key)
+    }
+
+    fn check_direct_command(command: &[String]) -> Result<()> {
         ensure!(
             command
                 .first()
@@ -573,6 +686,74 @@ impl Store {
                 && command.iter().map(|arg| arg.len()).sum::<usize>() <= 16_384,
             "direct command requires an absolute guest executable and at most 128 arguments totaling 16 KiB"
         );
+        Ok(())
+    }
+
+    fn existing_request(&self, key: &str) -> Result<Option<Lease>> {
+        let payload: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM leases WHERE request_key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        payload.map(|p| Ok(serde_json::from_str(&p)?)).transpose()
+    }
+
+    /// Validate a queued request and report its plan without writing the ledger.
+    pub fn preview_enqueue(&self, profile: &Profile, key: &str) -> Result<serde_json::Value> {
+        Self::check_enqueue_key(profile, key)?;
+        let existing = self.existing_request(key)?;
+        if let Some(lease) = &existing {
+            ensure!(
+                &lease.profile == profile && lease.command.is_none() && lease.client.is_none(),
+                "request key already used for a different profile or command"
+            );
+        }
+        Ok(serde_json::json!({
+            "dry_run": true,
+            "action": "enqueue",
+            "profile": profile.id,
+            "key": key,
+            "existing": existing.is_some(),
+            "lease": existing,
+        }))
+    }
+
+    /// Validate a direct job submission and report its plan without writing the ledger.
+    pub fn preview_submit(
+        &self,
+        profile: &Profile,
+        key: &str,
+        command: &[String],
+    ) -> Result<serde_json::Value> {
+        ensure!(profile.direct, "submit requires a direct job profile");
+        Self::check_request_key(key)?;
+        Self::check_direct_command(command)?;
+        let existing = self.existing_request(key)?;
+        if let Some(lease) = &existing {
+            ensure!(
+                &lease.profile == profile
+                    && lease.command.as_deref() == Some(command)
+                    && lease.client.is_none(),
+                "request key already used for a different profile or command"
+            );
+        }
+        Ok(serde_json::json!({
+            "dry_run": true,
+            "action": "submit",
+            "profile": profile.id,
+            "key": key,
+            "existing": existing.is_some(),
+            "lease": existing,
+        }))
+    }
+
+    pub fn submit(&mut self, profile: &Profile, key: &str, command: &[String]) -> Result<Lease> {
+        ensure!(profile.direct, "submit requires a direct job profile");
+        Self::check_request_key(key)?;
+        Self::check_direct_command(command)?;
         self.enqueue_request(profile, key, Some(command))
     }
 
@@ -582,10 +763,7 @@ impl Store {
         key: &str,
         command: Option<&[String]>,
     ) -> Result<Lease> {
-        ensure!(
-            !key.is_empty() && key.len() <= 128 && !key.chars().any(char::is_control),
-            "request key must contain 1-128 printable characters"
-        );
+        Self::check_key_format(key)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -658,6 +836,7 @@ impl Store {
             failure: None,
             renew_by: None,
             claimed_at: None,
+            stop_reason: None,
         };
         tx.execute(
             "INSERT INTO leases(id,request_key,payload) VALUES (?1,?2,?3)",
@@ -827,6 +1006,29 @@ impl Store {
         Ok(())
     }
 
+    /// Stop an unfinished lease for a recorded reason (`preempted` or `drained`).
+    /// Returns false when the lease is already finished or cancelled.
+    pub fn stop_with_reason(&mut self, id: &str, reason: &str) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx
+            .query_row("SELECT payload FROM leases WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        let mut lease: Lease = serde_json::from_str(&old.context("unknown lease")?)?;
+        if lease.terminal() || lease.cancelled {
+            return Ok(false);
+        }
+        lease.cancelled = true;
+        lease.stop_reason = Some(reason.into());
+        tx.execute(
+            "UPDATE leases SET payload=?1 WHERE id=?2",
+            params![serde_json::to_string(&lease)?, id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Start ending a lease that was cancelled or whose time is up, deciding
     /// on the stored lease so a renewal committed a moment ago is honoured.
     /// Returns the lease when it is now ending.
@@ -840,10 +1042,16 @@ impl Store {
         }
         if lease.outcome.is_none() {
             lease.outcome = Some(
-                match (lease.cancelled, lease.profile.sandbox) {
-                    (true, true) => "released",
-                    (true, false) => "cancelled",
-                    (false, _) => "expired",
+                match (
+                    lease.cancelled,
+                    lease.stop_reason.as_deref(),
+                    lease.profile.sandbox,
+                ) {
+                    (true, Some("preempted"), _) => "preempted",
+                    (true, Some("drained"), _) => "drained",
+                    (true, _, true) => "released",
+                    (true, _, false) => "cancelled",
+                    (false, _, _) => "expired",
                 }
                 .into(),
             );
@@ -886,8 +1094,45 @@ impl Store {
     }
 
     pub fn drain(&self, host: &str, drained: bool) -> Result<()> {
-        self.conn.execute("INSERT INTO drains VALUES (?1,?2) ON CONFLICT(host) DO UPDATE SET drained=excluded.drained", params![host, drained])?;
+        self.drain_with_deadline(host, drained, None)
+    }
+
+    /// Stop new admissions on a host and optionally record when its remaining
+    /// leases should be ended. A plain drain clears any previous deadline.
+    pub fn drain_with_deadline(
+        &self,
+        host: &str,
+        drained: bool,
+        deadline: Option<i64>,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO drains VALUES (?1,?2) ON CONFLICT(host) DO UPDATE SET drained=excluded.drained",
+            params![host, drained],
+        )?;
+        let key = format!("drain:deadline:{host}");
+        if drained && let Some(deadline) = deadline {
+            tx.execute(
+                "INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, deadline.to_string()],
+            )?;
+        } else {
+            tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn drain_deadline(&self, host: &str) -> Result<Option<i64>> {
+        let value: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [format!("drain:deadline:{host}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(value.and_then(|v| v.parse().ok()))
     }
 
     pub fn drained(&self, host: &str) -> Result<bool> {
@@ -900,10 +1145,50 @@ impl Store {
             .unwrap_or(false))
     }
 
+    /// Lift drain, drain deadline, circuit breaker and quarantine in one
+    /// transaction so every resume path applies the same semantics.
+    pub fn resume(&self, host: &str) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM drains WHERE host=?1", [host])?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (?1,?2,?3)",
+            params![
+                format!("drain:deadline:{host}"),
+                format!("health:circuit:{host}"),
+                format!("health:quarantine:{host}"),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn clear_host_circuit(&self, host: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM meta WHERE key=?1",
             params![format!("health:circuit:{host}")],
+        )?;
+        Ok(())
+    }
+
+    pub fn quarantined(&self, host: &str) -> Result<bool> {
+        Self::quarantined_on(&self.conn, host)
+    }
+
+    pub(crate) fn quarantined_on(conn: &Connection, host: &str) -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM meta WHERE key=?1",
+                [format!("health:quarantine:{host}")],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn clear_quarantine(&self, host: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM meta WHERE key=?1",
+            params![format!("health:quarantine:{host}")],
         )?;
         Ok(())
     }
@@ -935,7 +1220,52 @@ impl Store {
                 "updated_at": now,
             }),
         )?;
+        if failures >= 5 && !self.quarantined(host)? {
+            self.observation(
+                &format!("health:quarantine:{host}"),
+                &serde_json::json!({"since": now, "failures": failures}),
+            )?;
+        }
         Ok(open_until.is_some())
+    }
+
+    pub fn record_audit(&self, entry: &serde_json::Value) -> Result<()> {
+        let at = entry["at"]
+            .as_i64()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO audit(at, entry) VALUES (?1,?2)",
+            params![at, entry.to_string()],
+        )?;
+        let max: i64 = tx.query_row("SELECT COALESCE(MAX(seq),0) FROM audit", [], |r| r.get(0))?;
+        if max > 10_000 {
+            tx.execute("DELETE FROM audit WHERE seq <= ?1", [max - 10_000])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn audit_log(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT entry FROM audit ORDER BY seq DESC LIMIT ?1")?;
+        let rows = stmt.query_map([limit as i64], |r| r.get::<_, String>(0))?;
+        let raw: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut entries: Vec<serde_json::Value> = raw
+            .iter()
+            .map(|row| Ok(serde_json::from_str(row)?))
+            .collect::<Result<_>>()?;
+        entries.reverse();
+        Ok(entries)
     }
 
     pub fn host_circuit_open(&self, host: &str, now: i64) -> Result<bool> {
@@ -1061,6 +1391,7 @@ impl Store {
             });
             let i = remaining.remove(0);
             let candidate = pending[i].take();
+            let owner = Self::queue_owner_key(&leases[i]).to_owned();
             let (best, decisions) = placement::evaluate(
                 &tx,
                 config,
@@ -1068,6 +1399,7 @@ impl Store {
                 candidate.unwrap_or(&leases[i].profile),
                 now,
                 excluded,
+                Some(&owner),
             )?;
             let mut alternatives = std::mem::take(&mut rejected[i]);
             if best.is_none() {
@@ -1076,7 +1408,7 @@ impl Store {
                 // until that alternative actually gets the reservation.
                 for p in leases[i].alternatives(config) {
                     let (fit, reasons) =
-                        placement::evaluate(&tx, config, &leases, p, now, excluded)?;
+                        placement::evaluate(&tx, config, &leases, p, now, excluded, Some(&owner))?;
                     if fit.is_some() {
                         pending[i] = Some(p);
                         break;
@@ -1094,7 +1426,16 @@ impl Store {
             }
             let mut decisions = if best.is_none() && candidate.is_some() {
                 alternatives.remove(&leases[i].profile.id);
-                placement::evaluate(&tx, config, &leases, &leases[i].profile, now, excluded)?.1
+                placement::evaluate(
+                    &tx,
+                    config,
+                    &leases,
+                    &leases[i].profile,
+                    now,
+                    excluded,
+                    Some(&owner),
+                )?
+                .1
             } else {
                 decisions
             };
@@ -1228,6 +1569,25 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn quota_allows(active: &[Lease], client: &crate::config::ApiClient, profile: &Profile) -> bool {
+    let (mut count, mut cpus, mut memory) = (0usize, 0u64, 0u64);
+    for lease in active
+        .iter()
+        .filter(|l| l.client.as_deref() == Some(client.id.as_str()))
+    {
+        count += 1;
+        cpus += u64::from(lease.profile.cpus);
+        memory += u64::from(lease.profile.memory_mib);
+    }
+    count < client.max_sandboxes as usize
+        && client
+            .max_cpus
+            .is_none_or(|limit| cpus + u64::from(profile.cpus) <= u64::from(limit))
+        && client
+            .max_memory_mib
+            .is_none_or(|limit| memory + u64::from(profile.memory_mib) <= u64::from(limit))
 }
 
 fn reservation_cmp(a: (u64, u64), b: (u64, u64)) -> std::cmp::Ordering {

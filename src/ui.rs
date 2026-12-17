@@ -108,7 +108,7 @@ fn generate_random_hex() -> String {
 fn load_inventory(state: &Path, config: Option<&Path>) -> Option<Config> {
     config
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| toml::from_str(&t).ok())
+        .and_then(|t| Config::parse(&t).ok())
         .or_else(|| {
             Store::open_read_only(state)
                 .ok()?
@@ -532,12 +532,12 @@ async fn set_drain(svc: Arc<UiService>, host: String, drained: bool) -> Response
             return Err(StatusCode::NOT_FOUND);
         }
         let store = Store::open(&state).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        store
-            .drain(&host, drained)
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        if !drained {
-            let _ = store.clear_host_circuit(&host);
-        }
+        let result = if drained {
+            store.drain(&host, true)
+        } else {
+            store.resume(&host)
+        };
+        result.map_err(|_| StatusCode::BAD_REQUEST)?;
         notify::wake(&state);
         Ok(())
     })

@@ -227,6 +227,194 @@ fn state_files_are_private() {
 }
 
 #[test]
+fn dry_run_describe_audit_and_drain_deadline_work_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| -> Value {
+        let out = cli(dir.path(), args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert!(cli(dir.path(), &["init"]).status.success());
+
+    for args in [
+        vec!["enqueue", "linux-smoke", "--key", "auto:reserved"],
+        vec![
+            "enqueue",
+            "linux-smoke",
+            "--key",
+            "auto:reserved",
+            "--dry-run",
+        ],
+    ] {
+        let out = cli(dir.path(), &args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("auto:"));
+    }
+    let preview = run(&["enqueue", "linux-smoke", "--key", "preview", "--dry-run"]);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["existing"], false);
+    assert_eq!(run(&["status"]), serde_json::json!([]));
+    let created = run(&["enqueue", "linux-smoke", "--key", "preview"]);
+    let id = created["id"].as_str().unwrap();
+    let repeated = run(&["enqueue", "linux-smoke", "--key", "preview", "--dry-run"]);
+    assert_eq!(repeated["existing"], true);
+    assert_eq!(repeated["lease"]["id"], id);
+
+    let lease = run(&["describe", id]);
+    let conditions = lease["conditions"].as_array().unwrap();
+    assert_eq!(conditions.len(), 2);
+    assert_eq!(conditions[0]["type"], "Scheduled");
+    assert_eq!(conditions[0]["reason"], "Queued");
+    assert_eq!(conditions[1]["type"], "Ready");
+    let host = run(&["describe", "linux-pilot", "--host"]);
+    assert_eq!(host["kind"], "host");
+    assert_eq!(host["conditions"][1]["reason"], "Eligible");
+
+    assert!(
+        !cli(
+            dir.path(),
+            &["drain", "linux-pilot", "--deadline-secs", "0"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !cli(
+            dir.path(),
+            &["drain", "linux-pilot", "--deadline-secs", "90000"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        cli(
+            dir.path(),
+            &["drain", "linux-pilot", "--deadline-secs", "30"]
+        )
+        .status
+        .success()
+    );
+    let drained = run(&["describe", "linux-pilot", "--host"]);
+    assert_eq!(drained["drained"], true);
+    assert!(drained["drain_deadline"].as_i64().is_some());
+    assert_eq!(drained["conditions"][1]["reason"], "Drained");
+    assert!(cli(dir.path(), &["resume", "linux-pilot"]).status.success());
+    let resumed = run(&["describe", "linux-pilot", "--host"]);
+    assert_eq!(resumed["drained"], false);
+    assert!(resumed["drain_deadline"].is_null());
+    assert_eq!(resumed["conditions"][1]["reason"], "Eligible");
+
+    let audit = run(&["audit"]);
+    let actions: Vec<_> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["audit"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["enqueue", "drain", "resume"]);
+    let latest = run(&["audit", "--limit", "1"]);
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+    assert_eq!(latest[0]["audit"], "resume");
+    assert!(!cli(dir.path(), &["audit", "--limit", "0"]).status.success());
+}
+
+#[test]
+fn dry_run_submit_and_restore_work_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/direct.toml");
+    let run = |state: &Path, config: &str, args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_husker-fleet"))
+            .arg("--state")
+            .arg(state)
+            .args(["--config", config])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let state = dir.path().join("state");
+    assert!(run(&state, config, &["init"]).status.success());
+    let out = run(
+        &state,
+        config,
+        &[
+            "submit",
+            "first-job",
+            "--key",
+            "dry",
+            "--dry-run",
+            "--",
+            "/bin/uname",
+            "-s",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let preview: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["existing"], false);
+    let status: Value = serde_json::from_slice(&run(&state, config, &["status"]).stdout).unwrap();
+    assert_eq!(status, serde_json::json!([]));
+    let invalid = run(
+        &state,
+        config,
+        &[
+            "submit",
+            "first-job",
+            "--key",
+            "dry",
+            "--dry-run",
+            "--",
+            "uname",
+        ],
+    );
+    assert!(!invalid.status.success());
+
+    let submitted = run(
+        &state,
+        config,
+        &[
+            "submit",
+            "first-job",
+            "--key",
+            "job",
+            "--",
+            "/bin/uname",
+            "-s",
+        ],
+    );
+    assert!(submitted.status.success());
+    let lease: Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let snapshot = dir.path().join("snapshot");
+    assert!(
+        run(&state, config, &["backup", snapshot.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let restored = dir.path().join("restored");
+    let out = run(&restored, config, &["restore", snapshot.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Value = serde_json::from_slice(&run(&restored, config, &["status"]).stdout).unwrap();
+    assert_eq!(rows[0]["id"], lease["id"]);
+    assert_eq!(rows[0]["conditions"][0]["type"], "Scheduled");
+    assert!(
+        !run(&restored, config, &["restore", snapshot.to_str().unwrap()])
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn polling_interval_must_allow_enough_time_for_the_profile_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
     assert!(cli(dir.path(), &["init"]).status.success());

@@ -314,12 +314,16 @@ fn inventory(origin: &str) -> Config {
                 "agent-box-public".into(),
             ],
             max_sandboxes: 2,
+            max_cpus: None,
+            max_memory_mib: None,
         },
         ApiClient {
             id: "other".into(),
             token_env: "FLEET_API_TOKEN_OTHER".into(),
             profiles: vec!["agent-box".into()],
             max_sandboxes: 1,
+            max_cpus: None,
+            max_memory_mib: None,
         },
     ];
     cfg.validate().unwrap();
@@ -1289,6 +1293,132 @@ async fn a_sandbox_that_cannot_be_provisioned_tells_its_client_why() {
     assert_eq!(failure("wrong-image").await, "image_check_failed");
 }
 
+async fn next_watch_event(response: &mut reqwest::Response, buffer: &mut String) -> Value {
+    loop {
+        if let Some(pos) = buffer.find("\n\n") {
+            let frame: String = buffer.drain(..pos + 2).collect();
+            for line in frame.lines() {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+            continue;
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(5), response.chunk())
+            .await
+            .expect("watch event timed out")
+            .unwrap()
+            .expect("watch stream ended before an event arrived");
+        buffer.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn watch_streams_changes_to_the_clients_sandbox_list() {
+    let f = fixture().await;
+    let mut live = reqwest::Client::new()
+        .get(format!("{}/v1/watch", f.api))
+        .bearer_auth(AGENTS)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    assert!(
+        live.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let mut buffer = String::new();
+    assert_eq!(next_watch_event(&mut live, &mut buffer).await, json!([]));
+    let (status, created) = f.create(AGENTS, "agent-box", "watched").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let event = next_watch_event(&mut live, &mut buffer).await;
+    assert_eq!(event.as_array().unwrap().len(), 1);
+    assert_eq!(event[0]["id"], created["id"]);
+    assert_eq!(event[0]["state"], "queued");
+    assert_eq!(event[0]["conditions"][0]["type"], "Scheduled");
+    // Another client sees its own watch without this sandbox.
+    let mut other = reqwest::Client::new()
+        .get(format!("{}/v1/watch", f.api))
+        .bearer_auth(OTHER)
+        .send()
+        .await
+        .unwrap();
+    let mut other_buffer = String::new();
+    assert_eq!(
+        next_watch_event(&mut other, &mut other_buffer).await,
+        json!([])
+    );
+    assert_eq!(
+        f.call(None, Method::GET, "/v1/watch", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn sandbox_quotas_and_conditions_share_the_api_contract() {
+    let mut f = fixture().await;
+    let mut cfg = f.cfg.clone();
+    cfg.api_clients[0].max_sandboxes = 5;
+    cfg.api_clients[0].max_cpus = Some(1);
+    std::fs::write(&f.config, toml::to_string(&cfg).unwrap()).unwrap();
+    let (status, created) = f.create(AGENTS, "agent-box", "quota-1").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conditions = created["conditions"].as_array().unwrap();
+    assert_eq!(
+        (
+            &conditions[0]["type"],
+            &conditions[0]["status"],
+            &conditions[0]["reason"]
+        ),
+        (&json!("Scheduled"), &json!("False"), &json!("Queued"))
+    );
+    assert_eq!(
+        (
+            &conditions[1]["type"],
+            &conditions[1]["status"],
+            &conditions[1]["reason"]
+        ),
+        (&json!("Ready"), &json!("False"), &json!("Queued"))
+    );
+    let (status, body) = f.create(AGENTS, "agent-box", "quota-2").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body, json!({"error": "quota_exceeded"}));
+    cfg.api_clients[0].max_cpus = None;
+    cfg.api_clients[0].max_memory_mib = Some(512);
+    std::fs::write(&f.config, toml::to_string(&cfg).unwrap()).unwrap();
+    let (status, body) = f.create(AGENTS, "agent-box", "quota-3").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body, json!({"error": "quota_exceeded"}));
+    cfg.api_clients[0].max_memory_mib = None;
+    std::fs::write(&f.config, toml::to_string(&cfg).unwrap()).unwrap();
+    for step in 1..=4 {
+        f.tick(chrono::Utc::now().timestamp() + step).await;
+    }
+    let id = created["id"].as_str().unwrap();
+    let (_, shown) = f
+        .call(
+            Some(AGENTS),
+            Method::GET,
+            &format!("/v1/sandboxes/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(shown["state"], "ready");
+    let conditions = shown["conditions"].as_array().unwrap();
+    assert_eq!(
+        (&conditions[0]["status"], &conditions[0]["reason"]),
+        (&json!("True"), &json!("Assigned"))
+    );
+    assert_eq!(
+        (&conditions[1]["status"], &conditions[1]["reason"]),
+        (&json!("True"), &json!("Running"))
+    );
+    let (status, _) = f.create(AGENTS, "agent-box", "quota-4").await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
 #[tokio::test]
 async fn the_controller_ticks_early_only_while_standalone_work_moves() {
     use husker_fleet::controller::tick_due;
@@ -1421,6 +1551,8 @@ async fn the_current_inventory_decides_which_tokens_are_accepted() {
         token_env: "FLEET_API_TOKEN_WEAK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 1,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     std::fs::write(&f.config, toml::to_string(&cfg).unwrap()).unwrap();
     // A removed client loses access without a restart.

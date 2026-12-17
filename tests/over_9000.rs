@@ -64,6 +64,8 @@ fn two_host_config(profiles: Vec<Profile>) -> Config {
         backend: Default::default(),
         architecture: Default::default(),
         linux_vmm: Default::default(),
+        labels: Default::default(),
+        taints: Default::default(),
     };
     Config {
         hosts: vec![host("h1", 17777, 2), host("h2", 17778, 2)],
@@ -71,6 +73,7 @@ fn two_host_config(profiles: Vec<Profile>) -> Config {
         github_app: None,
         repository_discovery: None,
         api_clients: vec![],
+        priority_classes: Default::default(),
     }
 }
 
@@ -217,6 +220,8 @@ async fn warm_pool_boots_claims_instantly_and_survives_stale_controller_save() {
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let leased = controller
         .store
@@ -278,6 +283,8 @@ async fn warm_pool_enforces_remaining_lifetime_handles_drift_and_preempts_for_de
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let cold = controller
         .store
@@ -335,6 +342,8 @@ async fn warm_pool_enforces_remaining_lifetime_handles_drift_and_preempts_for_de
         token_env: "TOK".into(),
         profiles: vec!["other-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let _demand = c3.store.sandbox(&p_other, &c_other, "real-job").unwrap();
     c3.tick(&cfg3, now + 3).await.unwrap();
@@ -358,6 +367,8 @@ fn priority_and_live_fair_share_ordering_in_admit() {
         token_env: "TOK".into(),
         profiles: vec!["batch".into(), "interactive".into()],
         max_sandboxes: 10,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let low_lease = store.sandbox(&low, &client_a, "low-first").unwrap();
     let high_lease = store.sandbox(&high, &client_a, "high-second").unwrap();
@@ -381,6 +392,8 @@ fn priority_and_live_fair_share_ordering_in_admit() {
         token_env: "TOK".into(),
         profiles: vec!["shared".into()],
         max_sandboxes: 10,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let a1 = store2.sandbox(&equal, &client_a, "a1").unwrap();
     let a2 = store2.sandbox(&equal, &client_a, "a2").unwrap();
@@ -412,6 +425,8 @@ async fn circuit_breaker_ignores_image_errors_but_opens_on_host_failures() {
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 10,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let now = 2_000_000_000i64;
     for i in 0..3 {
@@ -487,6 +502,8 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let lease = store.sandbox(&p, &client, "ui-test").unwrap();
     drop(store);
@@ -602,6 +619,14 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
             .drained("h1")
             .unwrap()
     );
+    {
+        let store = Store::open(&state_dir).unwrap();
+        for n in 0..5 {
+            let _ = store.record_host_failure("h1", 1000 + n).unwrap();
+        }
+        assert!(store.quarantined("h1").unwrap());
+        assert!(store.host_circuit_open("h1", 1010).unwrap());
+    }
 
     let res = http
         .post(format!("{base}/api/hosts/h1/resume"))
@@ -612,12 +637,12 @@ async fn mission_control_ui_enforces_host_origin_csrf_and_serves_actions() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(
-        !Store::open_read_only(&state_dir)
-            .unwrap()
-            .drained("h1")
-            .unwrap()
-    );
+    {
+        let store = Store::open_read_only(&state_dir).unwrap();
+        assert!(!store.drained("h1").unwrap());
+        assert!(!store.quarantined("h1").unwrap());
+        assert!(!store.host_circuit_open("h1", 1010).unwrap());
+    }
 
     let res = http
         .post(format!("{base}/api/leases/{}/cancel", lease.id))
@@ -683,6 +708,8 @@ async fn tui_selection_tracks_lease_id_across_list_changes_and_display_smoke() {
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 10,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let l1 = store.sandbox(&p, &client, "first").unwrap();
     let l2 = store.sandbox(&p, &client, "second").unwrap();
@@ -870,6 +897,8 @@ async fn preemption_deduplicates_while_cleaning_and_skips_drained_hosts() {
         token_env: "TOK".into(),
         profiles: vec!["real-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let _real = ctrl.store.sandbox(&real_p, &client, "need-one").unwrap();
     ctrl.tick(&cfg, now + 3).await.unwrap();
@@ -908,6 +937,8 @@ async fn preemption_deduplicates_while_cleaning_and_skips_drained_hosts() {
         token_env: "TOK".into(),
         profiles: vec!["big-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let _big = ctrl.store.sandbox(&big_p, &client_big, "too-big").unwrap();
     ctrl.tick(&cfg, now + 5).await.unwrap();
@@ -1068,6 +1099,8 @@ async fn provider_outage_does_not_open_host_circuit_while_host_transport_failure
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 10,
+        max_cpus: None,
+        max_memory_mib: None,
     };
 
     // 1. Three ProviderFailure errors during preflight MUST NOT open the host circuit (MED-1).
@@ -1216,6 +1249,8 @@ async fn stuck_cleanup_on_h1_does_not_block_preemption_on_h2() {
         token_env: "TOK".into(),
         profiles: vec!["real-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let demand = ctrl.store.sandbox(&real_p, &client, "blocked").unwrap();
     ctrl.tick(&cfg, now + 3).await.unwrap();
@@ -1248,6 +1283,8 @@ async fn warm_claim_skips_drained_and_circuit_open_hosts_and_retires_them() {
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let now = chrono::Utc::now().timestamp();
 
@@ -1348,6 +1385,8 @@ async fn multi_vm_preemption_frees_enough_resources_for_larger_demand() {
         token_env: "TOK".into(),
         profiles: vec!["work-2cpu".into(), "work-4cpu".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let now = chrono::Utc::now().timestamp();
 
@@ -1440,6 +1479,8 @@ async fn claimed_warm_vm_resets_warm_pool_failure_backoff() {
         token_env: "TOK".into(),
         profiles: vec!["agent-box".into()],
         max_sandboxes: 10,
+        max_cpus: None,
+        max_memory_mib: None,
     };
 
     let mut ctrl = Controller {
@@ -1561,6 +1602,8 @@ async fn preemption_skips_memory_blocked_host_and_preempts_healthy_host() {
         token_env: "TOK".into(),
         profiles: vec!["real-any".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let demand = ctrl.store.sandbox(&real_p, &client, "mem-block").unwrap();
     ctrl.tick(&cfg, now + 3).await.unwrap(); // reserved on h1
@@ -1614,6 +1657,8 @@ async fn preemption_prioritizes_higher_priority_demand_over_older_low_priority()
         token_env: "TOK".into(),
         profiles: vec!["low-1cpu".into(), "high-2cpu".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let low_job = ctrl.store.sandbox(&low_p, &client, "older-low").unwrap();
     let high_job = ctrl.store.sandbox(&high_p, &client, "newer-high").unwrap();
@@ -1678,6 +1723,8 @@ async fn preemption_chooses_minimal_set_when_memory_bound() {
         token_env: "TOK".into(),
         profiles: vec!["work-mem".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let demand = ctrl.store.sandbox(&demand_p, &client, "mem-need").unwrap();
     ctrl.tick(&cfg, now + 3).await.unwrap();
@@ -1750,6 +1797,8 @@ async fn overdue_cleanup_on_h1_does_not_block_preemption_on_h2() {
         token_env: "TOK".into(),
         profiles: vec!["real-box".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let _demand = ctrl
         .store
@@ -5642,6 +5691,8 @@ async fn capability_selection_prefers_warm_then_available_and_preserves_a_claim_
         token_env: "API_TOKEN".into(),
         profiles: vec!["small".into(), "large".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let mut ctrl = Controller {
         store: Store::memory().unwrap(),
@@ -5709,6 +5760,8 @@ async fn capability_admission_rechecks_approved_profiles_when_first_choice_is_bl
             token_env: "API_TOKEN".into(),
             profiles: vec!["small".into(), "large".into(), "online".into()],
             max_sandboxes: 4,
+            max_cpus: None,
+            max_memory_mib: None,
         };
         cfg.api_clients.push(client.clone());
         cfg.validate().unwrap();
@@ -5792,6 +5845,8 @@ fn overflow_config() -> Config {
         token_env: "API_TOKEN".into(),
         profiles: vec!["small".into(), "large".into(), "other".into()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     });
     cfg
 }
@@ -5815,6 +5870,8 @@ fn losing_a_fallback_slot_keeps_the_original_queue_priority() {
         token_env: "OTHER".into(),
         profiles: vec!["other".into()],
         max_sandboxes: 1,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     let second = store
         .sandbox(&cfg.profiles[2], &competitor, "fixed")
@@ -5862,6 +5919,227 @@ async fn idle_standby_on_an_alternative_host_yields_to_queued_requirements() {
     assert_eq!(lease.host.unwrap().id, "h2");
 }
 
+fn sandbox_client(id: &str, profiles: Vec<&str>) -> ApiClient {
+    ApiClient {
+        id: id.into(),
+        token_env: "TOK".into(),
+        profiles: profiles.into_iter().map(str::to_owned).collect(),
+        max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
+    }
+}
+
+#[tokio::test]
+async fn higher_priority_sandbox_preempts_only_strictly_lower_claimed_sandboxes() {
+    let low = sandbox_profile("batch", vec!["h1"], 0, 20);
+    let high = sandbox_profile("interactive", vec!["h1"], 0, 90);
+    let equal = sandbox_profile("equal", vec!["h1"], 0, 20);
+    let mut cfg = two_host_config(vec![low.clone(), high.clone(), equal.clone()]);
+    cfg.hosts.retain(|h| h.id == "h1");
+    cfg.hosts[0].slots = 1;
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let low_client = sandbox_client("low", vec!["batch", "equal"]);
+    let high_client = sandbox_client("high", vec!["interactive"]);
+    let low_lease = ctrl.store.sandbox(&low, &low_client, "low").unwrap();
+    for step in 0..3 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    assert_eq!(
+        ctrl.store.lease(&low_lease.id).unwrap().unwrap().phase,
+        "running"
+    );
+    // An equal-priority request does not preempt.
+    let equal_lease = ctrl.store.sandbox(&equal, &low_client, "equal").unwrap();
+    ctrl.tick(&cfg, now + 3).await.unwrap();
+    assert!(!ctrl.store.lease(&low_lease.id).unwrap().unwrap().cancelled);
+    assert_eq!(
+        ctrl.store.lease(&equal_lease.id).unwrap().unwrap().phase,
+        "queued"
+    );
+    // A higher-priority request cancels the lower one, but is not admitted in the same tick.
+    let high_lease = ctrl.store.sandbox(&high, &high_client, "high").unwrap();
+    ctrl.tick(&cfg, now + 4).await.unwrap();
+    let victim = ctrl.store.lease(&low_lease.id).unwrap().unwrap();
+    assert!(victim.cancelled);
+    assert_eq!(victim.stop_reason.as_deref(), Some("preempted"));
+    assert_eq!(
+        ctrl.store.lease(&high_lease.id).unwrap().unwrap().phase,
+        "queued"
+    );
+    for step in 5..8 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    let finished = ctrl.store.lease(&low_lease.id).unwrap().unwrap();
+    assert!(finished.terminal());
+    assert_eq!(finished.outcome.as_deref(), Some("preempted"));
+    assert_eq!(
+        ctrl.store.lease(&high_lease.id).unwrap().unwrap().phase,
+        "running"
+    );
+}
+
+#[tokio::test]
+async fn preemption_uses_the_waiting_requests_own_priority_not_an_alternative() {
+    let victim = sandbox_profile("victim", vec!["h1"], 0, 60);
+    let mut own = sandbox_profile("own-low", vec!["h1"], 0, 40);
+    own.memory_mib = 512;
+    let mut alternative = sandbox_profile("alt-high", vec!["h1"], 0, 90);
+    alternative.memory_mib = 1024;
+    let mut cfg = two_host_config(vec![victim.clone(), own.clone(), alternative.clone()]);
+    cfg.hosts.retain(|h| h.id == "h1");
+    cfg.hosts[0].slots = 1;
+    cfg.hosts[0].cpus = 4;
+    cfg.hosts[0].memory_mib = 4096;
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let victim_client = sandbox_client("victim", vec!["victim"]);
+    let victim_lease = ctrl
+        .store
+        .sandbox(&victim, &victim_client, "victim")
+        .unwrap();
+    for step in 0..3 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    assert_eq!(
+        ctrl.store.lease(&victim_lease.id).unwrap().unwrap().phase,
+        "running"
+    );
+    let request_client = sandbox_client("requester", vec!["own-low", "alt-high"]);
+    let request = ctrl
+        .store
+        .sandbox_matching(
+            &cfg,
+            &request_client,
+            "low-with-high-alternative",
+            husker_fleet::store::placement::Requirements {
+                cpus: Some(1),
+                memory_mib: Some(512),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(request.profile.id, "own-low");
+    ctrl.tick(&cfg, now + 3).await.unwrap();
+    assert!(
+        !ctrl
+            .store
+            .lease(&victim_lease.id)
+            .unwrap()
+            .unwrap()
+            .cancelled,
+        "an alternative profile's higher priority must not justify preemption"
+    );
+    assert_eq!(
+        ctrl.store.lease(&request.id).unwrap().unwrap().phase,
+        "queued"
+    );
+}
+
+#[test]
+fn five_host_failures_quarantine_a_host_until_cleared() {
+    let p = sandbox_profile("agent-box", vec!["h1"], 0, 50);
+    let cfg = two_host_config(vec![p.clone()]);
+    let mut store = Store::memory().unwrap();
+    store
+        .observation("controller:last_valid_inventory", &json!(cfg))
+        .unwrap();
+    for n in 0..5 {
+        let opened = store.record_host_failure("h1", 1000 + n).unwrap();
+        assert_eq!(opened, n >= 2);
+        assert_eq!(store.quarantined("h1").unwrap(), n >= 4);
+    }
+    let client = sandbox_client("agents", vec!["agent-box"]);
+    let lease = store.sandbox(&p, &client, "blocked").unwrap();
+    store.admit(&cfg, 1100).unwrap();
+    let blocked = store.lease(&lease.id).unwrap().unwrap();
+    assert!(blocked.host.is_none());
+    assert_eq!(blocked.placement["h1"].reason, "quarantined");
+    let report = health::report(&store, 1100).unwrap();
+    assert!(
+        report
+            .alerts
+            .iter()
+            .any(|a| a.code == "host_quarantined" && a.target == "h1")
+    );
+    let host = json!(report)["hosts"][0].clone();
+    assert_eq!(host["quarantined"], true);
+    assert_eq!(host["conditions"][1]["reason"], "Quarantined");
+    assert!(health::metrics(&report).contains("runner_fleet_host_quarantined{host=\"h1\"} 1"));
+
+    store.clear_quarantine("h1").unwrap();
+    store.clear_host_circuit("h1").unwrap();
+    store.admit(&cfg, 1200).unwrap();
+    assert_eq!(store.lease(&lease.id).unwrap().unwrap().phase, "reserved");
+}
+
+#[tokio::test]
+async fn drain_deadline_ends_remaining_leases_after_the_deadline() {
+    let p = sandbox_profile("agent-box", vec!["h1"], 0, 50);
+    let cfg = two_host_config(vec![p.clone()]);
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let client = sandbox_client("agents", vec!["agent-box"]);
+    let lease = ctrl.store.sandbox(&p, &client, "live").unwrap();
+    for step in 0..3 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    assert_eq!(
+        ctrl.store.lease(&lease.id).unwrap().unwrap().phase,
+        "running"
+    );
+    ctrl.store
+        .drain_with_deadline("h1", true, Some(now + 10))
+        .unwrap();
+    assert_eq!(ctrl.store.drain_deadline("h1").unwrap(), Some(now + 10));
+    ctrl.tick(&cfg, now + 9).await.unwrap();
+    assert_eq!(
+        ctrl.store.lease(&lease.id).unwrap().unwrap().phase,
+        "running"
+    );
+    ctrl.tick(&cfg, now + 10).await.unwrap();
+    let ended = ctrl.store.lease(&lease.id).unwrap().unwrap();
+    assert!(ended.terminal());
+    assert_eq!(ended.stop_reason.as_deref(), Some("drained"));
+    assert_eq!(ended.outcome.as_deref(), Some("drained"));
+}
+
+#[tokio::test]
+async fn plain_drain_clears_a_previous_deadline() {
+    let p = sandbox_profile("agent-box", vec!["h1"], 0, 50);
+    let cfg = two_host_config(vec![p.clone()]);
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let client = sandbox_client("agents", vec!["agent-box"]);
+    let lease = ctrl.store.sandbox(&p, &client, "live").unwrap();
+    for step in 0..3 {
+        ctrl.tick(&cfg, now + step).await.unwrap();
+    }
+    ctrl.store
+        .drain_with_deadline("h1", true, Some(now + 10))
+        .unwrap();
+    ctrl.store.drain("h1", true).unwrap();
+    assert_eq!(ctrl.store.drain_deadline("h1").unwrap(), None);
+    ctrl.tick(&cfg, now + 20).await.unwrap();
+    assert_eq!(
+        ctrl.store.lease(&lease.id).unwrap().unwrap().phase,
+        "running"
+    );
+}
+
 #[tokio::test]
 async fn adaptive_pool_tracks_real_bursts_and_retires_idle_standby() {
     let mut raw = json!(sandbox_profile("adaptive", vec!["h1"], 2, 50));
@@ -5887,6 +6165,8 @@ async fn adaptive_pool_tracks_real_bursts_and_retires_idle_standby() {
         token_env: "TOK".into(),
         profiles: vec![p.id.clone()],
         max_sandboxes: 4,
+        max_cpus: None,
+        max_memory_mib: None,
     };
     for n in 0..3 {
         let request = ctrl

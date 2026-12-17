@@ -314,6 +314,111 @@ fn flexible_work_preserves_capacity_for_a_burst_of_pinned_jobs() {
 }
 
 #[test]
+fn host_labels_and_taints_filter_placement_with_explanations() {
+    use husker_fleet::config::{Taint, Toleration};
+    let mut c = config();
+    c.hosts[0].labels.insert("zone".into(), "east".into());
+    c.hosts[1].labels.insert("zone".into(), "west".into());
+    c.profiles[0]
+        .host_selector
+        .insert("zone".into(), "east".into());
+    let mut s = Store::memory().unwrap();
+    s.enqueue(&c.profiles[0], "labelled").unwrap();
+    s.admit(&c, NOW).unwrap();
+    let labels = s.all().unwrap();
+    assert_eq!(labels[0].host.as_ref().unwrap().id, "a");
+    assert_eq!(labels[0].placement["b"].reason, "host_label_mismatch");
+
+    c.hosts[0].taints.push(Taint {
+        key: "gpu".into(),
+        value: Some("a100".into()),
+    });
+    let mut s = Store::memory().unwrap();
+    s.enqueue(&c.profiles[0], "untolerated").unwrap();
+    s.admit(&c, NOW).unwrap();
+    let untolerated = s.all().unwrap();
+    assert!(untolerated[0].host.is_none());
+    assert_eq!(untolerated[0].placement["a"].reason, "tainted");
+
+    c.profiles[0].tolerations.push(Toleration {
+        key: "gpu".into(),
+        value: Some("h100".into()),
+    });
+    let mut s = Store::memory().unwrap();
+    s.enqueue(&c.profiles[0], "wrong-value").unwrap();
+    s.admit(&c, NOW).unwrap();
+    assert_eq!(s.all().unwrap()[0].placement["a"].reason, "tainted");
+
+    c.profiles[0].tolerations[0].value = Some("a100".into());
+    let mut s = Store::memory().unwrap();
+    s.enqueue(&c.profiles[0], "exact").unwrap();
+    s.admit(&c, NOW).unwrap();
+    assert_eq!(s.all().unwrap()[0].host.as_ref().unwrap().id, "a");
+
+    // A valueless toleration matches any value and a valueless taint matches any toleration key.
+    let mut p = c.profiles[0].clone();
+    p.tolerations = vec![Toleration {
+        key: "gpu".into(),
+        value: None,
+    }];
+    assert!(husker_fleet::config::tolerates(
+        &p,
+        &Taint {
+            key: "gpu".into(),
+            value: Some("any".into()),
+        }
+    ));
+    p.tolerations = vec![Toleration {
+        key: "maintenance".into(),
+        value: Some("anything".into()),
+    }];
+    assert!(husker_fleet::config::tolerates(
+        &p,
+        &Taint {
+            key: "maintenance".into(),
+            value: None,
+        }
+    ));
+}
+
+#[test]
+fn spread_keeps_an_owner_off_a_host_when_another_is_free() {
+    let c = config();
+    let mut held_profile = c.profiles[0].clone();
+    held_profile.repository = "example/other".into();
+    let mut store = Store::memory().unwrap();
+    let mut held = store.enqueue(&held_profile, "held").unwrap();
+    held.host = Some(c.hosts[1].clone());
+    held.phase = "running".into();
+    store.save(&held).unwrap();
+
+    let mut spread = c.profiles[0].clone();
+    spread.repository = "example/spread".into();
+    spread.spread = true;
+    for n in 0..3 {
+        store.enqueue(&spread, &format!("request-{n}")).unwrap();
+    }
+    store.admit(&c, NOW).unwrap();
+    let leases = store.all().unwrap();
+    assert_eq!(
+        leases
+            .iter()
+            .map(|l| l.host.as_ref().map(|h| h.id.as_str()))
+            .collect::<Vec<_>>(),
+        [Some("b"), Some("a"), Some("b"), Some("a")]
+    );
+    // The second owner lease picks the conflict-free host even though it is more loaded.
+    assert_eq!(leases[2].placement["a"].reason, "owner_spread");
+    assert_eq!(leases[2].placement["a"].owner_leases, Some(1));
+    assert_eq!(leases[2].placement["b"].reason, "selected");
+    assert_eq!(leases[2].placement["b"].owner_leases, Some(0));
+    // Once every eligible host has an owner lease, normal load placement resumes.
+    assert_eq!(leases[3].placement["a"].reason, "selected");
+    assert_eq!(leases[3].placement["b"].reason, "eligible");
+    assert_eq!(leases[3].placement["a"].owner_leases, Some(1));
+}
+
+#[test]
 fn repeated_worker_changes_leave_bounded_history_and_a_visible_cutoff() {
     let c = config();
     let mut store = Store::memory().unwrap();

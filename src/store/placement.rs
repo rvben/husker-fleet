@@ -66,6 +66,8 @@ pub struct Candidate {
     pub selection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_leases: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_load: Option<(u64, u64)>,
 }
@@ -162,12 +164,15 @@ pub(super) fn evaluate<'a>(
     p: &Profile,
     now: i64,
     excluded: &BTreeMap<String, &'static str>,
+    owner_key: Option<&str>,
 ) -> Result<(Option<&'a Host>, Placement)> {
-    let mut best: Option<(&Host, (u64, u64))> = None;
+    let spread = p.spread.then_some(owner_key).flatten();
     let mut decisions = Placement::new();
+    let mut eligible: Vec<(&'a Host, (u64, u64), u32)> = Vec::new();
     for id in &p.hosts {
         let host = config.hosts.iter().find(|h| h.id == *id);
         let mut projected_load = None;
+        let mut owner_leases = None;
         let reason = if let Some(reason) = excluded.get(id) {
             *reason
         } else if let Some(h) = host {
@@ -176,6 +181,12 @@ pub(super) fn evaluate<'a>(
             let mem = used.memory_mib + u64::from(p.memory_mib);
             if !p.compatible_with(h) {
                 "incompatible"
+            } else if !h.labels_match(&p.host_selector) {
+                "host_label_mismatch"
+            } else if !h.taints_tolerated(p) {
+                "tainted"
+            } else if Store::quarantined_on(db, id)? {
+                "quarantined"
             } else if drained(db, id)? {
                 "drained"
             } else if Store::circuit_open_on(db, id, now)? {
@@ -200,14 +211,23 @@ pub(super) fn evaluate<'a>(
                 .into_iter()
                 .max_by(|a, b| reservation_cmp(*a, *b))
                 .expect("three resource fractions");
-                projected_load = Some(score);
-                if best.is_none_or(|(current, other)| {
-                    reservation_cmp(score, other)
-                        .then_with(|| id.cmp(&current.id))
-                        .is_lt()
-                }) {
-                    best = Some((h, score));
+                let conflicts = spread.map_or(0, |owner| {
+                    leases
+                        .iter()
+                        .filter(|l| {
+                            !l.terminal()
+                                && !l.cancelled
+                                && l.phase != "queued"
+                                && l.host.as_ref().is_some_and(|assigned| assigned.id == h.id)
+                                && Store::queue_owner_key(l) == owner
+                        })
+                        .count() as u32
+                });
+                if spread.is_some() {
+                    owner_leases = Some(conflicts);
                 }
+                projected_load = Some(score);
+                eligible.push((h, score, conflicts));
                 "eligible"
             }
         } else {
@@ -220,16 +240,39 @@ pub(super) fn evaluate<'a>(
                 precedence: None,
                 selection: None,
                 median_seconds: None,
+                owner_leases,
                 projected_load,
             },
         );
     }
-    if let Some((h, _)) = best
+    if spread.is_some()
+        && let Some(min_conflicts) = eligible.iter().map(|(_, _, conflicts)| *conflicts).min()
+        && min_conflicts == 0
+    {
+        for (host, _, conflicts) in &eligible {
+            if *conflicts > 0
+                && let Some(candidate) = decisions.get_mut(&host.id)
+            {
+                candidate.reason = "owner_spread".into();
+                candidate.projected_load = None;
+            }
+        }
+    }
+    let best = eligible
+        .into_iter()
+        .filter(|(h, _, _)| {
+            decisions
+                .get(&h.id)
+                .is_some_and(|d| d.projected_load.is_some())
+        })
+        .min_by(|(a, x, _), (b, y, _)| reservation_cmp(*x, *y).then_with(|| a.id.cmp(&b.id)))
+        .map(|(h, _, _)| h);
+    if let Some(h) = best
         && let Some(candidate) = decisions.get_mut(&h.id)
     {
         candidate.reason = "selected".into();
     }
-    Ok((best.map(|(h, _)| h), decisions))
+    Ok((best, decisions))
 }
 
 /// Read once per admission pass. Bound work under the write lock regardless
@@ -393,6 +436,7 @@ pub(super) fn warm<'a>(
             && l.deadline.is_some_and(|d| d >= minimum)
             && let Some(host) = &l.host
             && !drained(db, &host.id)?
+            && !Store::quarantined_on(db, &host.id)?
             && !Store::circuit_open_on(db, &host.id, now)?
         {
             return Ok(Some(l));
@@ -422,7 +466,7 @@ pub(super) fn availability(
     p: &Profile,
     now: i64,
 ) -> Result<(Availability, Placement)> {
-    let (best, decisions) = evaluate(db, config, leases, p, now, &BTreeMap::new())?;
+    let (best, decisions) = evaluate(db, config, leases, p, now, &BTreeMap::new(), None)?;
     let status = if p.sandbox && warm(db, leases, p, now)?.is_some() {
         Availability::Warm
     } else if best.is_some() {
@@ -448,6 +492,7 @@ impl Store {
                     "profile": p.id, "os": p.os, "architecture": p.architecture,
                     "cpus": p.cpus, "memory_mib": p.memory_mib, "capabilities": p.capabilities,
                     "lifetime_secs": p.lifetime_secs, "renew_secs": p.renew_secs,
+                    "priority": p.priority, "spread": p.spread,
                     "availability": availability
                 });
                 if p.sandbox {
@@ -470,11 +515,20 @@ impl Store {
             }
             let mut hosts = Vec::new();
             for h in &config.hosts {
+                let drained = drained(db, &h.id)?;
+                let quarantined = Store::quarantined_on(db, &h.id)?;
+                let circuit_open = Self::circuit_open_on(db, &h.id, now)?;
+                let reachable = crate::health::fresh_reachability(store, &h.id, now)?;
                 hosts.push(json!({
                     "id": h.id, "architecture": h.architecture, "backend": h.backend,
                     "slots": h.slots, "cpus": h.cpus, "memory_mib": h.memory_mib,
-                    "used": usage(&leases,h), "drained": drained(db,&h.id)?,
-                    "circuit_open": Self::circuit_open_on(db,&h.id,now)?
+                    "labels": h.labels, "taints": h.taints,
+                    "used": usage(&leases,h), "drained": drained,
+                    "quarantined": quarantined,
+                    "drain_deadline": self.drain_deadline(&h.id)?,
+                    "circuit_open": circuit_open,
+                    "reachable": reachable,
+                    "conditions": crate::conditions::host_conditions(reachable, drained, quarantined, circuit_open)
                 }));
             }
             Ok(json!({"observed_at": now, "hosts": hosts, "profiles": profiles}))

@@ -503,12 +503,14 @@ fn apply_pending_confirm(state_dir: &Path, pending: PendingConfirm, key: Key) ->
         },
         PendingConfirm::DrainHost { host, drain } => match Store::open(state_dir) {
             Ok(rw) => {
-                if let Err(err) = rw.drain(&host, drain) {
+                let result = if drain {
+                    rw.drain(&host, true)
+                } else {
+                    rw.resume(&host)
+                };
+                if let Err(err) = result {
                     format!("drain failed: {err}")
                 } else {
-                    if !drain {
-                        let _ = rw.clear_host_circuit(&host);
-                    }
                     notify::wake(state_dir);
                     format!("{} host {host}", if drain { "Drained" } else { "Resumed" })
                 }

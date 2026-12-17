@@ -1,5 +1,11 @@
 # Copy to fleet.toml. These are placeholders, not live infrastructure.
 # Use a private authenticated SSH tunnel to each loopback-only Husker daemon.
+# Named profile priorities resolve when the inventory is loaded; a profile may
+# set priority_class instead of priority.
+# [priority_classes]
+# interactive = 90
+# batch = 20
+
 [[hosts]]
 id = "linux-pilot"
 url = "http://127.0.0.1:17777"
@@ -7,6 +13,9 @@ token_env = "FLEET_HUSKER_TOKEN"
 slots = 1
 cpus = 2
 memory_mib = 3072
+# Operator labels and hard taints filter placement for selected profiles.
+# labels = { zone = "rack-a" }
+# taints = [{ key = "dedicated", value = "pilot" }]
 
 [[profiles]]
 id = "linux-smoke"
@@ -62,6 +71,10 @@ image_marker = "fleet-linux-v1"
 # warm_pool = 1        # Keep N pre-booted standby VMs ready (requires lifetime_secs >= 300)
 # adaptive_warm_pool = true  # Use warm_pool as a cap and scale to zero when idle
 # priority = 80        # Scheduling priority 0..=100 (default 50; higher placed first)
+# priority_class = "interactive"  # Named priority from [priority_classes] (instead of priority)
+# spread = true        # Prefer hosts without another active lease of the same owner
+# host_selector = { zone = "rack-a" }  # Required host labels
+# tolerations = [{ key = "dedicated", value = "pilot" }]  # Tolerate host taints (omit value for any)
 # runner_user = "agent"
 # image_marker = "fleet-sandbox-v1"
 # egress_https = ["api.example.com"]
@@ -71,3 +84,5 @@ image_marker = "fleet-linux-v1"
 # token_env = "FLEET_API_TOKEN_AGENTS"
 # profiles = ["agent-box"]
 # max_sandboxes = 4
+# max_cpus = 4        # Optional combined vCPU quota across the client's sandboxes
+# max_memory_mib = 8192  # Optional combined memory quota across the client's sandboxes

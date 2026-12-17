@@ -193,6 +193,9 @@ pub struct HostProbe {
     pub hard_expiry_api: bool,
     pub session_submission_api: bool,
     pub readiness_api: bool,
+    /// Worker OpenAPI `info.version` when advertised; informational.
+    #[serde(default)]
+    pub api_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_session_api: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -384,6 +387,8 @@ impl HttpBackend {
             backend,
             architecture,
             linux_vmm: Default::default(),
+            labels: Default::default(),
+            taints: Default::default(),
         };
         let api = self.probe_host(&host, Some(&health), true, true).await;
         ensure!(
@@ -427,11 +432,18 @@ impl HttpBackend {
             .await
             .ok()
             .flatten();
+        let api_version = schema
+            .as_ref()
+            .and_then(|s| s.pointer("/info/version"))
+            .and_then(Value::as_str)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
         HostProbe {
             host: host.id.clone(),
             healthy_backend: health
                 .is_some_and(|h| h["status"] == "ok" && h["backend"] == host.backend.api_name()),
             inventory_accessible: self.inventory(host).await.is_ok(),
+            api_version,
             hard_expiry_api: schema.as_ref().is_some_and(|s| {
                 s.pointer("/components/schemas/CreateVmApiRequest")
                     .is_some_and(|request| {

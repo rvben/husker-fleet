@@ -4,7 +4,11 @@ use crate::{
     store::{JobResult, Lease, Store, Work},
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroU32,
+    time::Duration,
+};
 
 /// Peak admitted client demand in any minute of the last fifteen minutes.
 /// Count a claimed standby at claim time. Replenishment cannot feed itself.
@@ -58,6 +62,46 @@ pub fn tick_due(before: &Work, settled: &Work, current: &Work, waited: Duration)
         });
     moving && waited >= Duration::from_millis(500)
 }
+
+#[derive(Default, Clone, Copy)]
+struct HostUsage {
+    slots: usize,
+    cpus: u64,
+    mem: u64,
+    macos: usize,
+}
+
+impl HostUsage {
+    fn add(&mut self, p: &crate::config::Profile) {
+        self.slots += 1;
+        self.cpus += u64::from(p.cpus);
+        self.mem += u64::from(p.memory_mib);
+        if p.os == crate::config::GuestOs::Macos {
+            self.macos += 1;
+        }
+    }
+    fn remove(&mut self, p: &crate::config::Profile) {
+        self.slots = self.slots.saturating_sub(1);
+        self.cpus = self.cpus.saturating_sub(u64::from(p.cpus));
+        self.mem = self.mem.saturating_sub(u64::from(p.memory_mib));
+        if p.os == crate::config::GuestOs::Macos {
+            self.macos = self.macos.saturating_sub(1);
+        }
+    }
+    fn fits(&self, h: &crate::config::Host, p: &crate::config::Profile) -> bool {
+        self.slots < h.slots as usize
+            && self.cpus + u64::from(p.cpus) <= u64::from(h.cpus)
+            && self.mem + u64::from(p.memory_mib) <= u64::from(h.memory_mib)
+            && (p.os != crate::config::GuestOs::Macos || self.macos < 2)
+    }
+}
+
+type PreemptPlan<'a> = (
+    &'a crate::config::Host,
+    Vec<&'a Lease>,
+    HostUsage,
+    (usize, i64, String, String),
+);
 
 /// One controller owns this ledger; the CLI holds an OS lock for its entire lifetime.
 /// Each non-idempotent external operation has a durable intent before it runs.
@@ -164,6 +208,18 @@ impl<B: Backend> Controller<B> {
             };
             if l.terminal() {
                 continue;
+            }
+            if !l.cancelled
+                && let Some(host) = &l.host
+                && self.store.drained(&host.id)?
+                && self
+                    .store
+                    .drain_deadline(&host.id)?
+                    .is_some_and(|deadline| current >= deadline)
+            {
+                let _ = self.store.stop_with_reason(&l.id, "drained")?;
+                l.cancelled = true;
+                l.stop_reason = Some("drained".into());
             }
             if l.key.starts_with("auto:")
                 && matches!(l.phase.as_str(), "queued" | "reserved")
@@ -291,6 +347,7 @@ impl<B: Backend> Controller<B> {
             self.store
                 .admit_with_exclusions(config, admit_now, &excluded)?;
             self.preempt_warm_for_demand(&eligible, admit_now)?;
+            self.preempt_sandboxes_for_demand(&eligible, admit_now)?;
         }
         Ok(())
     }
@@ -332,7 +389,9 @@ impl<B: Backend> Controller<B> {
                 current.is_none_or(|p| p.warm_pool == 0 || !lease.profile.guest_spec_matches(p));
             let host_unhealthy = match &lease.host {
                 Some(h) => {
-                    self.store.drained(&h.id)? || self.store.host_circuit_open(&h.id, now)?
+                    self.store.drained(&h.id)?
+                        || self.store.quarantined(&h.id)?
+                        || self.store.host_circuit_open(&h.id, now)?
                 }
                 None => false,
             };
@@ -446,7 +505,9 @@ impl<B: Backend> Controller<B> {
                     continue;
                 }
                 if let Some(h) = &l.host
-                    && (self.store.drained(&h.id)? || self.store.host_circuit_open(&h.id, now)?)
+                    && (self.store.drained(&h.id)?
+                        || self.store.quarantined(&h.id)?
+                        || self.store.host_circuit_open(&h.id, now)?)
                 {
                     continue;
                 }
@@ -584,7 +645,10 @@ impl<B: Backend> Controller<B> {
                 for h in &eligible.hosts {
                     if p.hosts.contains(&h.id)
                         && p.compatible_with(h)
+                        && h.labels_match(&p.host_selector)
+                        && h.taints_tolerated(p)
                         && !self.store.drained(&h.id)?
+                        && !self.store.quarantined(&h.id)?
                         && !self.store.host_circuit_open(&h.id, now)?
                         && !self.store.worker_memory_blocked(h, p.memory_mib, now)?
                     {
@@ -739,6 +803,187 @@ impl<B: Backend> Controller<B> {
                         .entry(Store::queue_owner_key(demand).to_owned())
                         .or_default() += 1;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Plan priority preemption for queued real requests that still do not fit
+    /// after standby preemption. Victims are cancelled now; admission places the
+    /// waiting request on a later tick after cleanup frees the host.
+    fn preempt_sandboxes_for_demand(&mut self, eligible: &Config, now: i64) -> Result<()> {
+        let leases = self.store.all()?;
+        let mut remaining: Vec<usize> = (0..leases.len())
+            .filter(|&i| {
+                let l = &leases[i];
+                l.phase == "queued" && !l.cancelled && !l.key.starts_with("warm:")
+            })
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let mut active_by_owner: HashMap<String, usize> = HashMap::new();
+        for lease in &leases {
+            if !lease.terminal() && lease.phase != "queued" {
+                *active_by_owner
+                    .entry(Store::queue_owner_key(lease).to_owned())
+                    .or_default() += 1;
+            }
+        }
+        let mut projected: HashMap<&str, HostUsage> = HashMap::new();
+        for l in &leases {
+            if l.terminal() {
+                continue;
+            }
+            let Some(h) = &l.host else {
+                continue;
+            };
+            let stuck_cleanup = l.create_uncertain
+                || l.registration_uncertain
+                || (l.phase == "cleaning"
+                    && l.phase_changed_at
+                        .is_some_and(|changed| now.saturating_sub(changed) > 60));
+            if l.cancelled && !stuck_cleanup {
+                continue;
+            }
+            projected.entry(h.id.as_str()).or_default().add(&l.profile);
+        }
+
+        let mut preempted_ids: HashSet<String> = HashSet::new();
+        while !remaining.is_empty() {
+            remaining.sort_by_key(|&i| {
+                let l = &leases[i];
+                let owner_active = active_by_owner
+                    .get(Store::queue_owner_key(l))
+                    .copied()
+                    .unwrap_or(0);
+                (std::cmp::Reverse(l.profile.priority), owner_active, i)
+            });
+            let demand = &leases[remaining.remove(0)];
+
+            let mut candidates: Vec<(&crate::config::Host, &crate::config::Profile)> = Vec::new();
+            for p in std::iter::once(&demand.profile).chain(demand.alternatives(eligible)) {
+                for h in &eligible.hosts {
+                    if p.hosts.contains(&h.id)
+                        && p.compatible_with(h)
+                        && h.labels_match(&p.host_selector)
+                        && h.taints_tolerated(p)
+                        && !self.store.drained(&h.id)?
+                        && !self.store.quarantined(&h.id)?
+                        && !self.store.host_circuit_open(&h.id, now)?
+                        && !self.store.worker_memory_blocked(h, p.memory_mib, now)?
+                    {
+                        candidates.push((h, p));
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            if let Some((host, profile)) = candidates.iter().find(|(h, p)| {
+                projected
+                    .get(h.id.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .fits(h, p)
+            }) {
+                projected.entry(host.id.as_str()).or_default().add(profile);
+                *active_by_owner
+                    .entry(Store::queue_owner_key(demand).to_owned())
+                    .or_default() += 1;
+                continue;
+            }
+
+            let mut best: Option<PreemptPlan<'_>> = None;
+            for (host, profile) in &candidates {
+                let base = projected.get(host.id.as_str()).copied().unwrap_or_default();
+                let victim_candidates: Vec<&Lease> = leases
+                    .iter()
+                    .filter(|l| {
+                        !l.terminal()
+                            && !l.cancelled
+                            && l.phase == "running"
+                            && l.profile.sandbox
+                            && l.client.is_some()
+                            && l.profile.priority < demand.profile.priority
+                            && l.host
+                                .as_ref()
+                                .is_some_and(|assigned| assigned.id == host.id)
+                            && !preempted_ids.contains(&l.id)
+                    })
+                    .collect();
+                if victim_candidates.is_empty() {
+                    continue;
+                }
+                for strategy in 0..2 {
+                    let mut sorted = victim_candidates.clone();
+                    if strategy == 0 {
+                        sorted.sort_by_key(|l| {
+                            (
+                                std::cmp::Reverse(l.profile.memory_mib),
+                                std::cmp::Reverse(l.profile.cpus),
+                                l.profile.priority,
+                                l.id.clone(),
+                            )
+                        });
+                    } else {
+                        sorted.sort_by_key(|l| {
+                            (
+                                std::cmp::Reverse(l.profile.cpus),
+                                std::cmp::Reverse(l.profile.memory_mib),
+                                l.profile.priority,
+                                l.id.clone(),
+                            )
+                        });
+                    }
+                    let mut usage = base;
+                    let mut chosen: Vec<&Lease> = Vec::new();
+                    for victim in sorted {
+                        chosen.push(victim);
+                        usage.remove(&victim.profile);
+                        if usage.fits(host, profile) {
+                            let mut idx = 0;
+                            while idx < chosen.len() {
+                                let mut trial = usage;
+                                trial.add(&chosen[idx].profile);
+                                if trial.fits(host, profile) {
+                                    chosen.remove(idx);
+                                    usage = trial;
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                            usage.add(profile);
+                            let priority_sum: i64 = chosen
+                                .iter()
+                                .map(|victim| i64::from(victim.profile.priority))
+                                .sum();
+                            let key = (
+                                chosen.len(),
+                                priority_sum,
+                                host.id.clone(),
+                                profile.id.clone(),
+                            );
+                            let better = best
+                                .as_ref()
+                                .is_none_or(|(_, _, _, best_key)| key.cmp(best_key).is_lt());
+                            if better {
+                                best = Some((host, chosen, usage, key));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((host, victims, usage_after, _)) = best {
+                for victim in &victims {
+                    let _ = self.store.stop_with_reason(&victim.id, "preempted")?;
+                    preempted_ids.insert(victim.id.clone());
+                }
+                projected.insert(host.id.as_str(), usage_after);
+                *active_by_owner
+                    .entry(Store::queue_owner_key(demand).to_owned())
+                    .or_default() += 1;
             }
         }
         Ok(())

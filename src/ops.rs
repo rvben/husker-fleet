@@ -36,7 +36,7 @@ pub async fn doctor(config_path: &Path, state_dir: Option<&Path>) -> DoctorRepor
     // 1. Inventory syntax and validation.
     let config: Option<Config> = match std::fs::read_to_string(config_path) {
         Ok(text) => match toml::from_str::<Config>(&text) {
-            Ok(cfg) => match cfg.validate() {
+            Ok(mut cfg) => match cfg.resolve_priority_classes().and_then(|()| cfg.validate()) {
                 Ok(()) => {
                     checks.push(CheckItem {
                         area: "config",
@@ -519,9 +519,37 @@ memory_mib = 4096
 {snippet}
 "#
         );
-        let cfg: Config = toml::from_str(&full)?;
-        cfg.validate()?;
+        let _cfg = Config::parse(&full)?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn doctor_distinguishes_inventory_errors_from_toml_syntax() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("fleet.toml");
+        let text = include_str!("../fleet.example.toml").replace(
+            "image_marker = \"fleet-linux-v1\"",
+            "image_marker = \"fleet-linux-v1\"\npriority_class = \"interactive\"",
+        );
+        std::fs::write(&config, text).expect("write inventory");
+        let report = doctor(&config, None).await;
+        let item = report
+            .checks
+            .iter()
+            .find(|check| check.area == "config")
+            .expect("config check");
+        assert_eq!(item.status, "fail");
+        assert!(
+            item.detail.contains("unknown priority class"),
+            "{}",
+            item.detail
+        );
+        assert!(!item.detail.contains("TOML parse error"));
+        assert!(
+            item.fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("inventory errors"))
+        );
     }
 
     #[tokio::test]

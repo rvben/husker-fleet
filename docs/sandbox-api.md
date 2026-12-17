@@ -48,6 +48,9 @@ id = "agents"
 token_env = "FLEET_API_TOKEN_AGENTS"
 profiles = ["agent-box"]
 max_sandboxes = 4
+# Optional quotas across all of this client's queued and live sandboxes:
+# max_cpus = 4
+# max_memory_mib = 8192
 ```
 
 - `lifetime_secs` is the hard limit of a lease.
@@ -60,9 +63,17 @@ max_sandboxes = 4
   claimed warm VM is guaranteed to have at least half of `lifetime_secs`
   (minimum 120 seconds) remaining; older warm VMs are rotated out and never
   handed to clients. Real demand preempts idle warm VMs when capacity is tight.
-- `priority` (`0..=100`, default `50`) orders queued admission alongside per-client
-  fair share.
-- `max_sandboxes` bounds the queued and live sandboxes one client may hold.
+- `priority` (`0..=100`, default `50`) or a named `priority_class` from
+  `[priority_classes]` orders queued admission alongside per-client fair
+  share. A higher-priority request can preempt a lower-priority claimed
+  sandbox; the preempted sandbox ends with outcome `preempted`.
+- `spread = true` prefers a host without another active sandbox of the same
+  client when one is available. `host_selector` and `tolerations` restrict
+  placement to matching labeled and untainted hosts.
+- `max_sandboxes`, `max_cpus` and `max_memory_mib` bound the queued and live
+  sandboxes one client may hold, by count and by the sum of profile CPUs and
+  memory across profiles. Matching requests skip profiles that would exceed
+  a quota; a named profile that would exceed it returns `quota_exceeded`.
 - A profile sets `egress_https` or `public_egress_deny`, not both. With
   `public_egress_deny`, the host must confirm the exact exclusions before the
   sandbox becomes `ready`.
@@ -123,6 +134,7 @@ JSON. A client sees only its own sandboxes; another client's ID answers
 | `GET /v1/sandboxes` | The client's queued and live sandboxes. |
 | `GET /v1/sandboxes/{id}` | One sandbox, see below. |
 | `GET /v1/sandboxes/{id}/events` | Server-Sent Events (`text/event-stream`) pushing sandbox state transitions until `ready`, `ending`, or `ended`. |
+| `GET /v1/watch` | Server-Sent Events pushing this client's non-terminal sandbox list (a JSON array) whenever it changes, for at most 60 seconds; reconnect to continue. |
 | `DELETE /v1/sandboxes/{id}` | Release it. The controller destroys the guest within about a second. |
 | `POST /v1/sandboxes/{id}/renew` | Say the sandbox is still in use. With `renew_secs` it then lasts that long again, up to its lifetime; without, nothing changes. |
 | `POST /v1/sandboxes/{id}/exec` `{"command", "key"?, "working_dir"?, "env"?, "timeout_secs"?}` | Start a command as `runner_user`. Returns its `id`. Repeating a `key` starts nothing new. |
@@ -189,8 +201,12 @@ A sandbox has `id`, `profile`, `key`, `created_at` and a `state`:
 
 `expires_at` appears once the sandbox is placed and is the earlier of its
 lifetime and its renewal window. `outcome` appears once it is ending, and
-`failure` when it could not be provisioned. Commands and files are accepted
-only while the state is `ready`; otherwise the answer is `sandbox_not_ready`.
+`failure` when it could not be provisioned. `conditions` is an array with
+`Scheduled` (`Assigned`, `Queued` or `Unplaced`) and `Ready` (`Running`,
+`Queued`, `Starting`, `Ending` or `Ended`) conditions, each carrying
+`type`, `status` (`True` or `False`), `reason`, `message` and
+`last_transition_at`. Commands and files are accepted only while the state
+is `ready`; otherwise the answer is `sandbox_not_ready`.
 
 The controller acts on a new or released sandbox within about a quarter of a
 second and looks again every half second while a guest is being created, so a
@@ -250,7 +266,7 @@ It never includes a host response.
 | 413 | `too_large` | The host's size policy refuses this transfer. |
 | 422 | `no_matching_profile` | No approved offline profile satisfies all requirements. |
 | 422 | `guest_refused` | The guest could not do it: no such file, a directory, a symlink in the path, a missing parent directory. Host and guest are healthy. |
-| 429 | `quota_exceeded` | The client already holds `max_sandboxes`. |
+| 429 | `quota_exceeded` | The request would exceed the client's `max_sandboxes`, `max_cpus` or `max_memory_mib` quota. |
 | 502 | `host_unavailable` | The host or the guest could not be reached or gave no usable answer. |
 | 503 | `unavailable` | The API is busy or its ledger is; retry. |
 
@@ -260,6 +276,8 @@ It never includes a host response.
 | --- | --- |
 | `released` | The client deleted it. |
 | `expired` | Its lifetime or its renewal window passed. |
+| `preempted` | A higher-priority request needed its capacity. |
+| `drained` | An operator drain deadline ended it. |
 | `sandbox_vm_stopped` | Its guest stopped. |
 | `sandbox_vm_replaced` | The guest under its name is no longer the one Fleet created. |
 | `failed` | It never became ready. |
@@ -341,7 +359,15 @@ or `file_write`. `result` is `ok` or the error code the client got. A record
 also names the `profile`, the command's `program` and `exec` ID, or the file
 `path`. It never holds command arguments, environment values or file content.
 Requests that are refused before they reach a sandbox, and reads of state and
-output, are not recorded.
+output, are not recorded. The API also appends the same records to the
+ledger's bounded audit table (newest 10,000 entries); `husker-fleet audit`
+prints them together with operator mutations such as `enqueue`, `submit`,
+`cancel`, `drain`, `resume` and `resolve`.
+
+`husker-fleet describe ID` prints a lease with its conditions, placement and
+timestamps; `describe HOST --host` prints a host's budgets, labels, taints,
+drain, quarantine and circuit state with `Ready` and `Schedulable`
+conditions.
 
 ## Trust and limits
 

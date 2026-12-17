@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,6 +14,9 @@ pub struct Config {
     /// Clients allowed to lease sandboxes through the API.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_clients: Vec<ApiClient>,
+    /// Named profile priorities resolved when the inventory is loaded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub priority_classes: BTreeMap<String, u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +29,29 @@ pub struct ApiClient {
     pub profiles: Vec<String>,
     /// Queued and live sandboxes this client may hold at once.
     pub max_sandboxes: u32,
+    /// Combined vCPUs of queued and live sandboxes this client may hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u32>,
+    /// Combined memory in MiB of queued and live sandboxes this client may hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mib: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Taint {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Toleration {
+    pub key: String,
+    /// Omitted value tolerates every value for this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -72,6 +98,12 @@ pub struct Host {
     /// Linux daemon request selector; its health API still reports firecracker.
     #[serde(default)]
     pub linux_vmm: LinuxVmm,
+    /// Operator labels matched by profile placement selectors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// Hard reservations: a profile must tolerate every taint to place here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<Taint>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +235,18 @@ pub struct Profile {
         skip_serializing_if = "is_default_priority"
     )]
     pub priority: u8,
+    /// Named priority resolved from `[priority_classes]` when loading inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_class: Option<String>,
+    /// Required host labels for placement.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_selector: BTreeMap<String, String>,
+    /// Host taints this profile tolerates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tolerations: Vec<Toleration>,
+    /// Prefer hosts without another active lease of the same owner key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spread: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -260,6 +304,38 @@ pub fn identifier(s: &str) -> bool {
         && s.len() <= 80
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn label_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn valid_host_labels(labels: &BTreeMap<String, String>) -> bool {
+    labels.len() <= 32
+        && labels
+            .iter()
+            .all(|(key, value)| identifier(key) && key.len() <= 63 && label_value(value))
+}
+
+pub fn tolerates(profile: &Profile, taint: &Taint) -> bool {
+    profile.tolerations.iter().any(|toleration| {
+        toleration.key == taint.key
+            && (toleration.value.is_none()
+                || taint.value.is_none()
+                || toleration.value == taint.value)
+    })
+}
+
+impl Host {
+    pub fn labels_match(&self, selector: &BTreeMap<String, String>) -> bool {
+        selector
+            .iter()
+            .all(|(key, value)| self.labels.get(key) == Some(value))
+    }
+
+    pub fn taints_tolerated(&self, profile: &Profile) -> bool {
+        self.taints.iter().all(|taint| tolerates(profile, taint))
+    }
 }
 
 pub(crate) fn valid_capabilities(names: &[String]) -> bool {
@@ -396,6 +472,41 @@ pub fn worker_endpoint(origin: &str, token_env: &str) -> Result<reqwest::Url> {
 }
 
 impl Config {
+    /// Parse, resolve named priority classes and validate an inventory document.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut config: Self = toml::from_str(text)?;
+        config.resolve_priority_classes()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn resolve_priority_classes(&mut self) -> Result<()> {
+        for (name, value) in &self.priority_classes {
+            ensure!(
+                identifier(name) && name.len() <= 63 && *value <= 100,
+                "priority classes require identifiers and priorities 0..=100"
+            );
+        }
+        for profile in &mut self.profiles {
+            let Some(name) = profile.priority_class.clone() else {
+                continue;
+            };
+            let value = self
+                .priority_classes
+                .get(&name)
+                .copied()
+                .with_context(|| format!("unknown priority class: {name}"))?;
+            ensure!(
+                profile.priority == default_priority(),
+                "profile {} sets both priority_class and a non-default priority",
+                profile.id
+            );
+            profile.priority = value;
+            profile.priority_class = None;
+        }
+        Ok(())
+    }
+
     /// Discovery templates in configured order, each with the suffix that
     /// separates its generated profile IDs. The first template has none, the
     /// first one on another guest platform is named after that platform, and
@@ -443,6 +554,25 @@ impl Config {
             self.profiles.iter().filter(|p| p.automatic).count() <= 512,
             "at most 512 automatic profiles are supported per controller"
         );
+        for (name, value) in &self.priority_classes {
+            ensure!(
+                identifier(name) && name.len() <= 63 && *value <= 100,
+                "priority classes require identifiers and priorities 0..=100"
+            );
+        }
+        for profile in &self.profiles {
+            if let Some(name) = &profile.priority_class {
+                ensure!(
+                    self.priority_classes.contains_key(name),
+                    "unknown priority class: {name}"
+                );
+                ensure!(
+                    profile.priority == default_priority(),
+                    "profile {} sets both priority_class and a non-default priority",
+                    profile.id
+                );
+            }
+        }
         ensure!(
             self.profiles
                 .iter()
@@ -522,6 +652,21 @@ impl Config {
                 h.slots > 0 && h.cpus > 0 && h.memory_mib > 0,
                 "host budgets must be positive"
             );
+            ensure!(
+                valid_host_labels(&h.labels),
+                "host labels require identifiers of at most 63 characters and printable values"
+            );
+            let mut taint_keys = HashSet::new();
+            ensure!(
+                h.taints.len() <= 32
+                    && h.taints.iter().all(|taint| {
+                        identifier(&taint.key)
+                            && taint.key.len() <= 63
+                            && taint_keys.insert(&taint.key)
+                            && taint.value.as_deref().is_none_or(label_value)
+                    }),
+                "host taints require unique identifier keys and printable values"
+            );
             let url = worker_endpoint(&h.url, &h.token_env)?;
             ensure!(
                 origins.insert(url.origin().ascii_serialization()),
@@ -536,6 +681,19 @@ impl Config {
                 "invalid or duplicate profile ID"
             );
             ensure!(p.priority <= 100, "profile priority must be 0..=100");
+            ensure!(
+                valid_host_labels(&p.host_selector),
+                "host_selector requires identifiers of at most 63 characters and printable values"
+            );
+            ensure!(
+                p.tolerations.len() <= 32
+                    && p.tolerations.iter().all(|toleration| {
+                        identifier(&toleration.key)
+                            && toleration.key.len() <= 63
+                            && toleration.value.as_deref().is_none_or(label_value)
+                    }),
+                "tolerations require identifier keys and printable values"
+            );
             ensure!(
                 p.capabilities.is_empty() || (p.sandbox && valid_capabilities(&p.capabilities)),
                 "capabilities require a sandbox and at most 32 unique identifiers"
@@ -704,6 +862,16 @@ impl Config {
                 "profile exceeds every host budget"
             );
             ensure!(
+                p.hosts.iter().any(|id| self.hosts.iter().any(|h| {
+                    h.id == *id
+                        && h.cpus >= p.cpus
+                        && h.memory_mib >= p.memory_mib
+                        && h.labels_match(&p.host_selector)
+                        && h.taints_tolerated(p)
+                })),
+                "profile host_selector or tolerations match no eligible host"
+            );
+            ensure!(
                 identifier(&p.runner_user) && p.runner_user != "root",
                 "runner account must be non-root"
             );
@@ -829,6 +997,11 @@ impl Config {
             ensure!(
                 (1..=64).contains(&client.max_sandboxes),
                 "an API client may hold 1 to 64 sandboxes"
+            );
+            ensure!(
+                client.max_cpus.is_none_or(|limit| limit > 0)
+                    && client.max_memory_mib.is_none_or(|limit| limit > 0),
+                "API client resource quotas must be positive"
             );
             ensure!(
                 !client.profiles.is_empty()

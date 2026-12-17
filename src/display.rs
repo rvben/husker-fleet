@@ -323,7 +323,9 @@ pub fn render_health(report: &Report, color: bool) -> String {
 }
 
 fn render_host_line(host: &Capacity, a: &Ansi, color: bool) -> String {
-    let state = if host.circuit_open {
+    let state = if host.quarantined {
+        a.red("QUARANT ")
+    } else if host.circuit_open {
         a.red("CIRCUIT ")
     } else if host.drained {
         a.yellow("DRAINED ")

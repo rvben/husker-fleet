@@ -77,6 +77,7 @@ async fn dispatch(
             return Json(json!({"paths": {}, "components": {"schemas": {}}})).into_response();
         }
         return Json(json!({
+            "info": {"version": "1.4.0"},
             "paths": {"/v1/vms": {"post": {}}, "/v1/vms/{name}/session-submissions": {"post": {}}, "/v1/vms/{name}/ready": {"get": {}}},
             "components": {"schemas": {
                 "CreateVmApiRequest": {"allOf": [{"$ref": "#/components/schemas/CreateVmRequest"}, {"properties": {"expires_after_secs": {}, "owner": {}}}]},
@@ -1421,6 +1422,7 @@ async fn probe_checks_protocol_and_private_repository_using_only_get_without_tou
     let (cfg, c, remote, server) = fixture().await;
     let report = c.backend.probe(&cfg).await.unwrap();
     assert!(report.passed());
+    assert_eq!(report.hosts[0].api_version.as_deref(), Some("1.4.0"));
     assert_eq!(c.store.all().unwrap()[0].phase, "queued");
     assert!(
         remote
@@ -1455,6 +1457,9 @@ async fn probe_fails_closed_for_legacy_api_unhealthy_host_or_public_repository()
         }
         let report = c.backend.probe(&cfg).await.unwrap();
         assert!(!report.passed(), "{failure}");
+        if failure == "legacy" {
+            assert_eq!(report.hosts[0].api_version, None);
+        }
         assert!(!serde_json::to_string(&report).unwrap().contains("SECRET"));
         assert!(
             remote

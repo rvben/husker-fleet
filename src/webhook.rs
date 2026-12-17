@@ -228,7 +228,7 @@ async fn receive(
         .collect::<String>();
     // SQLite work runs outside async workers. No raw event, signature, secret or URL is logged.
     match tokio::task::spawn_blocking(move || -> Result<bool> {
-        let config: Config = toml::from_str(&std::fs::read_to_string(&service.config)?)?;
+        let config = Config::parse(&std::fs::read_to_string(&service.config)?)?;
         config.validate()?;
         let (scope, delivery, digest) = if let Some(origin) = &service.gitea_origin {
             let name = payload["repository"]["full_name"].as_str();

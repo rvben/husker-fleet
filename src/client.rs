@@ -2109,10 +2109,11 @@ pub fn schema() -> Value {
         {"name": "key", "type": "string", "description": "The client's own key for it"},
         {"name": "profile", "type": "string", "description": "Profile it was leased from"},
         {"name": "state", "type": "string", "description": "queued, starting, ready, ending or ended; commands and files need ready"},
-        {"name": "outcome", "type": "string", "description": "Once ending: released, expired, sandbox_vm_stopped, sandbox_vm_replaced or failed"},
+        {"name": "outcome", "type": "string", "description": "Once ending: released, expired, preempted, drained, sandbox_vm_stopped, sandbox_vm_replaced or failed"},
         {"name": "failure", "type": "string", "description": "With outcome failed: create_rejected, image_check_failed, boot_timed_out or provisioning_failed"},
         {"name": "created_at", "type": "integer", "description": "Unix seconds"},
         {"name": "expires_at", "type": "integer", "description": "Unix seconds at which it ends unless renewed or released; known once placed on a host"},
+        {"name": "conditions", "type": "array", "description": "Scheduled and Ready conditions with status (True/False), reason, message and last_transition_at"},
     ]);
     let copied = json!([
         {"name": "sandbox", "type": "string", "description": "Sandbox ID"},
@@ -2125,7 +2126,7 @@ pub fn schema() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "description": "Lease disposable Linux sandboxes from a Husker Fleet API, run commands in them and copy files.",
         "output": {"piped": "json", "tty": "json"},
-        "notes": "Every command but exec prints one JSON value on standard output. A failure prints one JSON object {error, status?} on standard error and exits 125. The API URL comes from --api or FLEET_API_URL and the token from the variable named by --token-env (default FLEET_API_TOKEN); schema needs neither.",
+        "notes": "Every command but exec prints one JSON value on standard output. A failure prints one JSON object {error, status?} on standard error and exits 125. The API URL comes from --api or FLEET_API_URL and the token from the variable named by --token-env (default FLEET_API_TOKEN); schema needs neither. Over HTTP, GET /v1/watch streams this client's sandbox list as Server-Sent Events whenever it changes.",
         "global_args": [
             {"name": "--api", "type": "string", "required": false, "description": "API URL; https, or http on this machine. Defaults to FLEET_API_URL"},
             {"name": "--token-env", "type": "string", "required": false, "default": "FLEET_API_TOKEN", "description": "Environment variable that holds the client's API token"},
@@ -2216,7 +2217,7 @@ pub fn schema() -> Value {
             {"kind": "unauthorized", "exit_code": 125, "retryable": false, "message": "The token is not one of the API's clients", "hint": "Check --token-env"},
             {"kind": "profile_not_allowed", "exit_code": 125, "retryable": false, "message": "Not a sandbox profile this client may lease"},
             {"kind":"no_matching_profile","exit_code":125,"retryable":false,"message":"No approved offline profile matches the requirements","hint":"Inspect sandbox capacity"},
-            {"kind": "quota_exceeded", "exit_code": 125, "retryable": true, "message": "The client holds its maximum of sandboxes", "hint": "rm one, or wait for one to end"},
+            {"kind": "quota_exceeded", "exit_code": 125, "retryable": true, "message": "The client reached its sandbox, CPU or memory quota", "hint": "rm one, or wait for one to end"},
             {"kind": "key_conflict", "exit_code": 125, "retryable": false, "message": "The key belongs to a sandbox of another profile"},
             {"kind": "not_found", "exit_code": 125, "retryable": false, "message": "No such sandbox of this client, command or file"},
             {"kind": "sandbox_not_ready", "exit_code": 125, "retryable": true, "message": "The sandbox is not ready yet, or is ending", "hint": "show the sandbox; create --wait waits for ready"},
