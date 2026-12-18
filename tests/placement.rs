@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use husker_fleet::{
-    config::Config,
+    config::{Config, OwnerLimit},
     demand::{self, Job, Observation, Snapshot},
     store::Store,
 };
@@ -44,6 +44,34 @@ fn spreads_cross_repository_burst_instead_of_filling_first_host() {
     }
     s.admit(&c, NOW).unwrap();
     assert_eq!(placements(&s), ["a", "b", "a", "b", "a", "b"]);
+}
+
+#[test]
+fn owner_limits_cap_active_repository_leases_and_unblock_when_one_finishes() {
+    let mut c = config();
+    c.owner_limits
+        .insert("example/pilot".into(), OwnerLimit { max_active: 1 });
+    let mut s = Store::memory().unwrap();
+    let first = s.enqueue(&c.profiles[0], "first").unwrap();
+    let second = s.enqueue(&c.profiles[0], "second").unwrap();
+    s.admit(&c, NOW).unwrap();
+    let first = s.lease(&first.id).unwrap().unwrap();
+    let second = s.lease(&second.id).unwrap().unwrap();
+    assert_eq!(first.phase, "reserved");
+    assert_eq!(second.phase, "queued");
+    assert_eq!(second.placement["a"].reason, "owner_limit");
+    assert_eq!(second.placement["b"].reason, "owner_limit");
+
+    let mut finished = first.clone();
+    finished.phase = "finished".into();
+    finished.outcome = Some("runner_exited".into());
+    s.save(&finished).unwrap();
+    s.admit(&c, NOW + 1).unwrap();
+    assert_eq!(
+        s.lease(&second.id).unwrap().unwrap().phase,
+        "reserved",
+        "queued owner work must proceed after an active lease finishes"
+    );
 }
 
 #[test]

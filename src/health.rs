@@ -209,7 +209,7 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
     let mut warm_pool_target = BTreeMap::new();
     let mut warm_pool: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(cfg) = &inventory {
-        for p in cfg.profiles.iter().filter(|p| p.sandbox && p.warm_pool > 0) {
+        for p in cfg.profiles.iter().filter(|p| p.warm_pool > 0) {
             warm_pool.entry(p.id.clone()).or_insert(0);
             warm_pool_target.insert(
                 p.id.clone(),
@@ -218,22 +218,23 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
         }
     }
     for lease in &leases {
-        if lease.profile.sandbox {
-            if lease.key.starts_with("warm:") && lease.client.is_none() {
-                let host_healthy = match &lease.host {
-                    Some(h) => !store.drained(&h.id)? && !store.host_circuit_open(&h.id, now)?,
-                    None => false,
-                };
-                let min_rem = Store::warm_min_remaining(&lease.profile);
-                if lease.usable(now)
-                    && host_healthy
-                    && lease
-                        .deadline
-                        .is_some_and(|d| d >= now.saturating_add(min_rem))
-                {
-                    *warm_pool.entry(lease.profile.id.clone()).or_default() += 1;
-                }
-            } else if !lease.terminal() {
+        let unclaimed_warm = lease.key.starts_with("warm:") && lease.client.is_none();
+        if unclaimed_warm {
+            let host_healthy = match &lease.host {
+                Some(h) => !store.drained(&h.id)? && !store.host_circuit_open(&h.id, now)?,
+                None => false,
+            };
+            let min_rem = Store::warm_min_remaining(&lease.profile);
+            if lease.usable(now)
+                && host_healthy
+                && lease
+                    .deadline
+                    .is_some_and(|d| d >= now.saturating_add(min_rem))
+            {
+                *warm_pool.entry(lease.profile.id.clone()).or_default() += 1;
+            }
+        } else if lease.profile.sandbox {
+            if !lease.terminal() {
                 *sandboxes.entry(lease.sandbox_state(now)).or_default() += 1;
             } else if let Some(failure) = &lease.failure {
                 *sandbox_failures.entry(failure.clone()).or_default() += 1;

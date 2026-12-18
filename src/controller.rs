@@ -23,7 +23,7 @@ pub(crate) fn warm_target(p: &crate::config::Profile, leases: &[Lease], now: i64
     let mut times: Vec<_> = leases
         .iter()
         .filter(|l| {
-            l.client.is_some()
+            (l.client.is_some() || l.claimed_at.is_some())
                 && l.reserved_at.is_some_and(|t| t > 0 && t <= now)
                 && l.profile.guest_spec_matches(p)
         })
@@ -382,7 +382,7 @@ impl<B: Backend> Controller<B> {
         lease.issue = Some("worker_memory_pressure".into());
     }
 
-    /// Keep up to `profile.warm_pool` matching standby sandboxes ready for
+    /// Keep up to `profile.warm_pool` matching standby guests ready for
     /// instant leasing, rotate stale or guest-drifted warm VMs, back off after
     /// consecutive warm provisioning failures, and avoid blocking unrelated
     /// warm pools when another host is drained.
@@ -401,10 +401,7 @@ impl<B: Backend> Controller<B> {
             {
                 continue;
             }
-            let current = config
-                .profiles
-                .iter()
-                .find(|p| p.id == lease.profile.id && p.sandbox);
+            let current = config.profiles.iter().find(|p| p.id == lease.profile.id);
             let drifted_or_removed =
                 current.is_none_or(|p| p.warm_pool == 0 || !lease.profile.guest_spec_matches(p));
             let host_unhealthy = match &lease.host {
@@ -427,11 +424,7 @@ impl<B: Backend> Controller<B> {
 
         // Re-read after cancellations so counts reflect only live matching warm VMs.
         let leases = self.store.all()?;
-        for profile in config
-            .profiles
-            .iter()
-            .filter(|p| p.sandbox && p.warm_pool > 0)
-        {
+        for profile in config.profiles.iter().filter(|p| p.warm_pool > 0) {
             // Pause warm replenishment for THIS profile only if real queued
             // work targets an overlapping healthy (non-drained, non-circuit) host.
             let mut overlapping_demand = false;
@@ -483,6 +476,8 @@ impl<B: Backend> Controller<B> {
                         Some(
                             "failed"
                                 | "sandbox_vm_stopped"
+                                | "job_vm_stopped"
+                                | "runner_failed"
                                 | "vm_disappeared"
                                 | "sandbox_vm_replaced"
                         )
@@ -659,6 +654,12 @@ impl<B: Backend> Controller<B> {
                 (std::cmp::Reverse(l.profile.priority), owner_active, i)
             });
             let demand = &leases[remaining.remove(0)];
+            let owner = Store::queue_owner_key(demand);
+            if eligible.owner_limits.get(owner).is_some_and(|limit| {
+                active_by_owner.get(owner).copied().unwrap_or(0) >= limit.max_active as usize
+            }) {
+                continue;
+            }
 
             let mut eligible_hosts = Vec::new();
             for p in std::iter::once(&demand.profile).chain(demand.alternatives(eligible)) {
@@ -1073,6 +1074,12 @@ impl<B: Backend> Controller<B> {
                 (std::cmp::Reverse(l.profile.priority), owner_active, i)
             });
             let demand = &leases[remaining.remove(0)];
+            let owner = Store::queue_owner_key(demand);
+            if eligible.owner_limits.get(owner).is_some_and(|limit| {
+                active_by_owner.get(owner).copied().unwrap_or(0) >= limit.max_active as usize
+            }) {
+                continue;
+            }
 
             let mut candidates: Vec<(&crate::config::Host, &crate::config::Profile)> = Vec::new();
             for p in std::iter::once(&demand.profile).chain(demand.alternatives(eligible)) {
@@ -1291,8 +1298,10 @@ impl<B: Backend> Controller<B> {
                         crate::config::GuestOs::Windows => 600,
                         crate::config::GuestOs::Linux => boot_timeout.map_or(120, NonZeroU32::get),
                     };
-                    let created_at = l.deadline.context("missing VM deadline")?
-                        - i64::from(l.profile.lifetime_secs);
+                    let created_at = l.claimed_at.unwrap_or(
+                        l.deadline.context("missing VM deadline")?
+                            - i64::from(l.profile.lifetime_secs),
+                    );
                     if now >= created_at + i64::from(budget) {
                         return Err(Unprovisioned::BootTimeout.into());
                     }
@@ -1323,6 +1332,17 @@ impl<B: Backend> Controller<B> {
                     } else {
                         l.profile.renew_secs.map(|window| ready + i64::from(window))
                     };
+                    l.phase = "running".into();
+                    l.issue = None;
+                    return Ok(());
+                }
+                if l.key.starts_with("warm:") && l.client.is_none() {
+                    // A pre-warmed CI/direct guest stops after preflight; the
+                    // command or runner registration begins only after a real
+                    // request claims this lease.
+                    let ready = now + started.elapsed().as_secs() as i64;
+                    l.running_since = Some(ready);
+                    l.renew_by = None;
                     l.phase = "running".into();
                     l.issue = None;
                     return Ok(());
@@ -1430,6 +1450,12 @@ impl<B: Backend> Controller<B> {
                 }
                 if l.profile.sandbox {
                     // The client owns the sessions; the lease ends on release or expiry.
+                    l.issue = None;
+                    return Ok(());
+                }
+                if l.key.starts_with("warm:") && l.client.is_none() {
+                    // Unclaimed pre-warmed CI/direct guest: stay ready without a
+                    // session until a real request claims this lease.
                     l.issue = None;
                     return Ok(());
                 }

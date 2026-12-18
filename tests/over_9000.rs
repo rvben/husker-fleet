@@ -53,6 +53,14 @@ image_marker = "box-v1"
     p
 }
 
+fn direct_profile(id: &str, hosts: Vec<&str>, warm_pool: u32) -> Profile {
+    let mut p = sandbox_profile(id, hosts, warm_pool, 50);
+    p.sandbox = false;
+    p.direct = true;
+    p.renew_secs = None;
+    p
+}
+
 fn two_host_config(profiles: Vec<Profile>) -> Config {
     let host = |id: &str, port: u16, slots: u32| Host {
         id: id.into(),
@@ -74,6 +82,7 @@ fn two_host_config(profiles: Vec<Profile>) -> Config {
         repository_discovery: None,
         api_clients: vec![],
         priority_classes: Default::default(),
+        owner_limits: Default::default(),
     }
 }
 
@@ -253,6 +262,73 @@ async fn warm_pool_boots_claims_instantly_and_survives_stale_controller_save() {
             .unwrap()
             .unwrap()
             .cancelled
+    );
+}
+
+#[tokio::test]
+async fn warm_pool_prewarms_direct_jobs_and_resumes_them_on_claim() {
+    let profile = direct_profile("direct-box", vec!["h1"], 1);
+    let config = two_host_config(vec![profile.clone()]);
+    let mut controller = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    controller.tick(&config, now).await.unwrap();
+    controller.tick(&config, now + 1).await.unwrap();
+    controller.tick(&config, now + 2).await.unwrap();
+
+    let warm = controller
+        .store
+        .all()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.key.starts_with("warm:"))
+        .unwrap();
+    assert_eq!(warm.phase, "running");
+    assert!(warm.command.is_none());
+    let report = health::report(&controller.store, now + 2).unwrap();
+    assert_eq!(report.warm_pool.get("direct-box"), Some(&1));
+    assert!(
+        health::metrics(&report).contains("runner_fleet_warm_pool_ready{profile=\"direct-box\"} 1")
+    );
+
+    let claimed = controller
+        .store
+        .submit_with_config(&config, &profile, "direct-1", &["/bin/true".into()])
+        .unwrap();
+    assert_eq!(claimed.id, warm.id);
+    assert_eq!(claimed.phase, "booted");
+    assert_eq!(claimed.key, "direct-1");
+    assert_eq!(
+        claimed.command.as_deref(),
+        Some(&["/bin/true".to_string()][..])
+    );
+    assert!(claimed.claimed_at.is_some());
+
+    // A stale controller save of the unclaimed standby must not undo the claim.
+    controller.store.save(&warm).unwrap();
+    let after = controller.store.lease(&claimed.id).unwrap().unwrap();
+    assert_eq!(after.key, "direct-1");
+    assert_eq!(after.phase, "booted");
+    assert_eq!(
+        after.command.as_deref(),
+        Some(&["/bin/true".to_string()][..])
+    );
+    assert!(after.claimed_at.is_some());
+
+    controller.tick(&config, now + 3).await.unwrap();
+    let after = controller.store.lease(&claimed.id).unwrap().unwrap();
+    assert_eq!(after.phase, "starting");
+    assert!(after.image_verified_at.is_some());
+    assert!(
+        controller
+            .store
+            .all()
+            .unwrap()
+            .iter()
+            .any(|l| l.key.starts_with("warm:") && l.id != warm.id),
+        "claiming a standby should replenish the warm target"
     );
 }
 

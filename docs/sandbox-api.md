@@ -57,8 +57,10 @@ max_sandboxes = 4
 - With `renew_secs`, a sandbox also ends when its client has not renewed it
   for that many seconds, so an abandoned sandbox frees its capacity long
   before the lifetime. Renewing never extends the lifetime.
-- With `warm_pool` (requires `lifetime_secs >= 300`), the controller keeps up to
-  that many pre-booted, preflight-verified standby VMs ready so incoming
+- With `warm_pool` (requires `lifetime_secs >= 300`, and available on sandbox,
+  direct and CI profiles without being set on discovery templates), the
+  controller keeps up to that many pre-booted, preflight-verified standby VMs
+  ready so incoming
   `POST /v1/sandboxes` requests claim an already-ready guest immediately. A
   claimed warm VM is guaranteed to have at least half of `lifetime_secs`
   (minimum 120 seconds) remaining; older warm VMs are rotated out and never

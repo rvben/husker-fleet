@@ -445,6 +445,26 @@ pub(super) fn warm<'a>(
     Ok(None)
 }
 
+pub(super) fn owner_limit(profile: &Profile) -> Placement {
+    profile
+        .hosts
+        .iter()
+        .map(|host| {
+            (
+                host.clone(),
+                Candidate {
+                    reason: "owner_limit".into(),
+                    precedence: None,
+                    selection: None,
+                    median_seconds: None,
+                    owner_leases: None,
+                    projected_load: None,
+                },
+            )
+        })
+        .collect()
+}
+
 pub(super) fn active(db: &Connection) -> Result<Vec<Lease>> {
     let mut stmt = db.prepare(super::UNFINISHED)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -467,7 +487,7 @@ pub(super) fn availability(
     now: i64,
 ) -> Result<(Availability, Placement)> {
     let (best, decisions) = evaluate(db, config, leases, p, now, &BTreeMap::new(), None)?;
-    let status = if p.sandbox && warm(db, leases, p, now)?.is_some() {
+    let status = if p.warm_pool > 0 && warm(db, leases, p, now)?.is_some() {
         Availability::Warm
     } else if best.is_some() {
         Availability::Fits

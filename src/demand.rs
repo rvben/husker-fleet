@@ -271,8 +271,11 @@ pub fn apply(
                         .min(64);
                     let needed = report.queued_jobs.min(cap).saturating_sub(report.supplied);
                     for _ in 0..needed {
-                        let mut lease =
-                            store.enqueue(p, &format!("auto:{}", uuid::Uuid::new_v4()))?;
+                        let mut lease = store.enqueue_with_config(
+                            config,
+                            p,
+                            &format!("auto:{}", uuid::Uuid::new_v4()),
+                        )?;
                         lease.demand_valid_until = Some(o.observed_at + 360);
                         lease.demand_observed_at = Some(o.observed_at);
                         store.save(&lease)?;

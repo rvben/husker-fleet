@@ -5,6 +5,13 @@
 # [priority_classes]
 # interactive = 90
 # batch = 20
+#
+# Optional active-lease caps keyed by scheduler owner: an API client ID, a
+# GitHub/Gitea repository (owner/repo), or a profile ID for direct/anonymous
+# work. Queued requests wait with reason "owner_limit" until an active lease
+# finishes.
+# [owner_limits."rvben/husker"]
+# max_active = 2
 
 [[hosts]]
 id = "linux-pilot"
@@ -72,8 +79,8 @@ image_marker = "fleet-linux-v1"
 # image_trust = "production"   # Worker trust policy required before create.
 # image_pull_timeout_secs = 300  # Optional pull/policy wait budget (30..=3600).
 # capabilities = ["rust"]  # Only declare features verified in the image.
-# warm_pool = 1        # Keep N pre-booted standby VMs ready (requires lifetime_secs >= 300)
-# adaptive_warm_pool = true  # Use warm_pool as a cap and scale to zero when idle
+# warm_pool = 1        # Keep N pre-booted standby guests ready (requires lifetime_secs >= 300)
+# adaptive_warm_pool = true  # Use warm_pool as a cap and scale to zero when idle; also works for CI/direct profiles
 # priority = 80        # Scheduling priority 0..=100 (default 50; higher placed first)
 # priority_class = "interactive"  # Named priority from [priority_classes] (instead of priority)
 # spread = true        # Prefer hosts without another active lease of the same owner

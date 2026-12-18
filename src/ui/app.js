@@ -447,6 +447,7 @@
     host_label_mismatch: "Check the host labels against the profile host_selector.",
     tainted: "Add a matching toleration or remove the host taint.",
     owner_spread: "Another eligible worker is free of this owner's leases.",
+    owner_limit: "This owner has reached its max_active lease limit.",
     memory_backoff: "The worker refused memory. Wait for backoff or reduce the request.",
     insufficient_memory: "Review memory requests and available capacity.",
     insufficient_cpu: "Review CPU requests and available capacity.",

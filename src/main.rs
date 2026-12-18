@@ -1294,7 +1294,7 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&store.preview_enqueue(p, &key)?)?
                 );
             } else {
-                let lease = store.enqueue(p, &key)?;
+                let lease = store.enqueue_with_config(&config, p, &key)?;
                 record_audit(
                     &store,
                     "enqueue",
@@ -1322,7 +1322,7 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&store.preview_submit(p, &key, &command)?)?
                 );
             } else {
-                let lease = store.submit(p, &key, &command)?;
+                let lease = store.submit_with_config(&config, p, &key, &command)?;
                 record_audit(
                     &store,
                     "submit",

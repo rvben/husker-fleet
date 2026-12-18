@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use husker_fleet::{
-    config::{ApiClient, Config},
+    config::{ApiClient, Config, OwnerLimit},
     store::{SandboxRefusal, Store},
 };
 use serde_json::json;
@@ -85,6 +85,94 @@ fn priority_classes_resolve_on_parse_and_reject_conflicts() {
             .to_string()
             .contains("0..=100")
     );
+}
+
+#[test]
+fn owner_limits_cap_api_client_leases_across_profiles() {
+    let mut config = example();
+    let profile = sandbox_profile(&mut config);
+    config.hosts[0].slots = 4;
+    config.hosts[0].cpus = 8;
+    config.hosts[0].memory_mib = 8192;
+    config
+        .owner_limits
+        .insert("agents".into(), OwnerLimit { max_active: 1 });
+    let agents = client(vec!["linux-smoke"], 8);
+    let mut store = Store::memory().unwrap();
+    let first = store.sandbox(&profile, &agents, "first").unwrap();
+    let second = store.sandbox(&profile, &agents, "second").unwrap();
+    store.admit(&config, 2_000_000_000).unwrap();
+    let first = store.lease(&first.id).unwrap().unwrap();
+    let second = store.lease(&second.id).unwrap().unwrap();
+    assert_eq!(first.phase, "reserved");
+    assert_eq!(second.phase, "queued");
+    assert_eq!(second.placement["linux-pilot"].reason, "owner_limit");
+}
+
+#[test]
+fn owner_limits_block_warm_claim_until_capacity_frees() {
+    let now = chrono::Utc::now().timestamp();
+    let mut config = example();
+    let profile = sandbox_profile(&mut config);
+    let mut warmed = profile.clone();
+    warmed.warm_pool = 1;
+    config.hosts[0].slots = 4;
+    config.hosts[0].cpus = 8;
+    config.hosts[0].memory_mib = 8192;
+    config
+        .owner_limits
+        .insert("agents".into(), OwnerLimit { max_active: 1 });
+    let agents = client(vec!["linux-smoke"], 8);
+    let mut store = Store::memory().unwrap();
+    let active = store.sandbox(&profile, &agents, "active").unwrap();
+    let mut active = store.lease(&active.id).unwrap().unwrap();
+    active.phase = "running".into();
+    active.host = Some(config.hosts[0].clone());
+    store.save(&active).unwrap();
+    let mut warm = store.enqueue_warm(&warmed).unwrap();
+    warm.phase = "running".into();
+    warm.host = Some(config.hosts[0].clone());
+    warm.deadline = Some(now + i64::from(warmed.lifetime_secs));
+    warm.running_since = Some(now);
+    store.save(&warm).unwrap();
+
+    let second = store
+        .sandbox_with_config(&config, &profile, &agents, "second")
+        .unwrap();
+    assert_ne!(second.id, warm.id);
+    assert_eq!(second.phase, "queued");
+    assert_eq!(
+        store.lease(&warm.id).unwrap().unwrap().key,
+        warm.key,
+        "capped owner must not claim an unassigned standby lease"
+    );
+
+    active.phase = "finished".into();
+    active.outcome = Some("released".into());
+    store.save(&active).unwrap();
+    let third = store
+        .sandbox_with_config(&config, &profile, &agents, "third")
+        .unwrap();
+    assert_eq!(third.id, warm.id);
+    assert!(third.claimed_at.is_some());
+}
+
+#[test]
+fn owner_limit_config_validation_and_limits() {
+    let mut config = example();
+    config
+        .owner_limits
+        .insert("agents".into(), OwnerLimit { max_active: 0 });
+    assert!(config.validate().is_err());
+    config
+        .owner_limits
+        .insert("".into(), OwnerLimit { max_active: 1 });
+    assert!(config.validate().is_err());
+    config.owner_limits.clear();
+    config
+        .owner_limits
+        .insert("agents".into(), OwnerLimit { max_active: 2 });
+    config.validate().unwrap();
 }
 
 #[test]

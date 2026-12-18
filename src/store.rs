@@ -478,9 +478,29 @@ impl Store {
     }
 
     pub fn enqueue(&mut self, profile: &Profile, key: &str) -> Result<Lease> {
+        self.enqueue_inner(None, profile, key)
+    }
+
+    /// Queue a job while enforcing configured owner limits and claiming a
+    /// matching ready warm standby when the owner has capacity.
+    pub fn enqueue_with_config(
+        &mut self,
+        config: &Config,
+        profile: &Profile,
+        key: &str,
+    ) -> Result<Lease> {
+        self.enqueue_inner(Some(config), profile, key)
+    }
+
+    fn enqueue_inner(
+        &mut self,
+        config: Option<&Config>,
+        profile: &Profile,
+        key: &str,
+    ) -> Result<Lease> {
         ensure!(!profile.direct, "use submit for direct job profiles");
         Self::check_enqueue_key(profile, key)?;
-        self.enqueue_request(profile, key, None)
+        self.enqueue_request(config, profile, key, None)
     }
 
     /// Queue a sandbox for an API client. The key is scoped to the client, so
@@ -493,12 +513,34 @@ impl Store {
         client: &crate::config::ApiClient,
         key: &str,
     ) -> Result<Lease> {
+        self.sandbox_inner(None, profile, client, key)
+    }
+
+    /// Queue or claim a sandbox while honoring configured owner limits.
+    pub fn sandbox_with_config(
+        &mut self,
+        config: &Config,
+        profile: &Profile,
+        client: &crate::config::ApiClient,
+        key: &str,
+    ) -> Result<Lease> {
+        self.sandbox_inner(Some(config), profile, client, key)
+    }
+
+    fn sandbox_inner(
+        &mut self,
+        config: Option<&Config>,
+        profile: &Profile,
+        client: &crate::config::ApiClient,
+        key: &str,
+    ) -> Result<Lease> {
         ensure!(profile.sandbox, "sandbox requires a sandbox profile");
         ensure!(
             crate::config::identifier(key) && key.len() <= 64,
             "sandbox key must be an identifier of at most 64 characters"
         );
         self.claim_or_enqueue_sandbox(
+            config,
             Selection::Named(profile),
             client,
             key,
@@ -519,6 +561,7 @@ impl Store {
         );
         requirements.capabilities.sort();
         self.claim_or_enqueue_sandbox(
+            Some(config),
             Selection::Matching(config, requirements),
             client,
             key,
@@ -526,12 +569,11 @@ impl Store {
         )
     }
 
-    /// Queue a pre-warmed standby sandbox owned by the controller until an API
-    /// client claims it.
+    /// Queue a pre-warmed standby guest owned by the controller until an API
+    /// client or matched job request claims it.
     pub fn enqueue_warm(&mut self, profile: &Profile) -> Result<Lease> {
-        ensure!(profile.sandbox, "warm pool requires a sandbox profile");
         let key = format!("warm:{}:{}", profile.id, uuid::Uuid::new_v4().simple());
-        self.enqueue_request(profile, &key, None)
+        self.enqueue_request(None, profile, &key, None)
     }
 
     /// Minimum remaining lifetime required before an unclaimed warm standby VM
@@ -575,6 +617,7 @@ impl Store {
 
     fn claim_or_enqueue_sandbox(
         &mut self,
+        config: Option<&Config>,
         selection: Selection<'_>,
         client: &crate::config::ApiClient,
         key: &str,
@@ -644,7 +687,9 @@ impl Store {
                 (p, Some(req))
             }
         };
-        if let Some(mut lease) = placement::warm(&tx, &active, profile, now)?.cloned() {
+        if Self::owner_limit_allows(config, &active, &client.id)
+            && let Some(mut lease) = placement::warm(&tx, &active, profile, now)?.cloned()
+        {
             lease.requirements = requirements;
             // Preserve original `enqueued_at` and `running_since` so boot
             // telemetry stays accurate; record client acquisition in `claimed_at`,
@@ -780,14 +825,37 @@ impl Store {
     }
 
     pub fn submit(&mut self, profile: &Profile, key: &str, command: &[String]) -> Result<Lease> {
+        self.submit_inner(None, profile, key, command)
+    }
+
+    /// Submit a direct job while honoring configured owner limits and claiming
+    /// a matching ready warm standby when the owner has capacity.
+    pub fn submit_with_config(
+        &mut self,
+        config: &Config,
+        profile: &Profile,
+        key: &str,
+        command: &[String],
+    ) -> Result<Lease> {
+        self.submit_inner(Some(config), profile, key, command)
+    }
+
+    fn submit_inner(
+        &mut self,
+        config: Option<&Config>,
+        profile: &Profile,
+        key: &str,
+        command: &[String],
+    ) -> Result<Lease> {
         ensure!(profile.direct, "submit requires a direct job profile");
         Self::check_request_key(key)?;
         Self::check_direct_command(command)?;
-        self.enqueue_request(profile, key, Some(command))
+        self.enqueue_request(config, profile, key, Some(command))
     }
 
     fn enqueue_request(
         &mut self,
+        config: Option<&Config>,
         profile: &Profile,
         key: &str,
         command: Option<&[String]>,
@@ -812,6 +880,42 @@ impl Store {
                 "request key already used for a different profile or command"
             );
             return Ok(lease);
+        }
+        if !key.starts_with("warm:") {
+            let now = chrono::Utc::now().timestamp();
+            let active = placement::active(&tx)?;
+            let owner = if profile.repository.is_empty() {
+                profile.id.as_str()
+            } else {
+                profile.repository.as_str()
+            };
+            if Self::owner_limit_allows(config, &active, owner)
+                && let Some(warm) = placement::warm(&tx, &active, profile, now)?.cloned()
+            {
+                let mut lease = warm;
+                lease.key = key.to_owned();
+                lease.profile = profile.clone();
+                lease.command = command.map(<[String]>::to_vec);
+                lease.client = None;
+                lease.requirements = None;
+                lease.claimed_at = Some(now);
+                lease.running_since = None;
+                lease.phase = "booted".into();
+                lease.phase_changed_at = Some(now);
+                lease.issue = None;
+                lease.image_started_at = None;
+                lease.image_retry_at = None;
+                lease.image_retries = 0;
+                lease.image_missing_polls = 0;
+                lease.image_polling = false;
+                lease.image_retry_requested = false;
+                tx.execute(
+                    "UPDATE leases SET request_key=?1, payload=?2 WHERE id=?3",
+                    params![key, serde_json::to_string(&lease)?, lease.id],
+                )?;
+                tx.commit()?;
+                return Ok(lease);
+            }
         }
         Self::insert_request(tx, profile, key, command, None, None)
     }
@@ -983,12 +1087,11 @@ impl Store {
         let old: Lease = serde_json::from_str(&old)?;
         // Preserve a concurrent warm-pool claim made while the controller was
         // awaiting remote I/O on the unclaimed warm lease.
-        if old.client.is_some() && updated.client.is_none() && updated.key.starts_with("warm:") {
-            updated.key = old.key.clone();
-            updated.client = old.client.clone();
-            updated.profile = old.profile.clone();
-            updated.claimed_at = old.claimed_at;
-            updated.requirements = old.requirements.clone();
+        if old.claimed_at.is_some()
+            && updated.claimed_at.is_none()
+            && updated.key.starts_with("warm:")
+        {
+            updated = old.clone();
         }
         updated.cancelled |= old.cancelled;
         // A renewal only ever moves the time forward, so the later one stands.
@@ -1431,8 +1534,25 @@ impl Store {
                 )
             });
             let i = remaining.remove(0);
-            let candidate = pending[i].take();
             let owner = Self::queue_owner_key(&leases[i]).to_owned();
+            let is_warm = leases[i].key.starts_with("warm:");
+            if !is_warm
+                && config.owner_limits.get(&owner).is_some_and(|limit| {
+                    active_by_owner.get(&owner).copied().unwrap_or(0) >= limit.max_active as usize
+                })
+            {
+                let decisions = placement::owner_limit(pending[i].unwrap_or(&leases[i].profile));
+                leases[i].placement = decisions;
+                let alternatives = std::mem::take(&mut rejected[i]);
+                if leases[i].record_decision(now, alternatives) {
+                    tx.execute(
+                        "UPDATE leases SET payload=?1 WHERE id=?2",
+                        params![serde_json::to_string(&leases[i])?, leases[i].id],
+                    )?;
+                }
+                continue;
+            }
+            let candidate = pending[i].take();
             let (best, decisions) = placement::evaluate(
                 &tx,
                 config,
@@ -1609,6 +1729,24 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+impl Store {
+    fn owner_limit_allows(config: Option<&Config>, active: &[Lease], owner: &str) -> bool {
+        config
+            .and_then(|config| config.owner_limits.get(owner))
+            .is_none_or(|limit| {
+                active
+                    .iter()
+                    .filter(|lease| {
+                        !lease.terminal()
+                            && lease.phase != "queued"
+                            && Self::queue_owner_key(lease) == owner
+                    })
+                    .count()
+                    < limit.max_active as usize
+            })
     }
 }
 

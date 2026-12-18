@@ -85,7 +85,11 @@ Workers can carry `labels` and hard `taints`; profiles choose workers with
 `host_selector` and `tolerations`. A profile with `spread = true` prefers a
 worker without another active lease of the same owner when one is available.
 Profiles may name a `priority_class` from `[priority_classes]` instead of a
-numeric `priority`.
+numeric `priority`. `[owner_limits."OWNER"]` with `max_active = N` caps active
+leases per scheduler owner (API client ID, repository `owner/repo`, or profile
+ID for anonymous/direct work); queued requests wait with placement reason
+`owner_limit` until an active lease finishes, and never preempt warm standbys
+to exceed the cap.
 
 Real requests precede standby work. Fleet ranks requests by priority, then
 by the owner's active reservations, then arrival order. When several workers
@@ -245,13 +249,20 @@ profiles' `hosts` lists. Run `husker-fleet --config fleet.toml check` and
 
 ## Adapt standby capacity
 
-On a sandbox profile, set `warm_pool = 3` and `adaptive_warm_pool = true`
-to keep up to three standby guests. The target follows the largest number
-of admitted client requests arriving in any 60 seconds of the last 15 minutes.
-Claims count at claim time. Unclaimed standby creation never counts as demand.
-The target falls to zero after an idle window. Worker budgets, real demand
-and failure backoff still constrain replenishment. Without the adaptive flag,
-`warm_pool` stays a fixed target.
+Set `warm_pool = 3` and optionally `adaptive_warm_pool = true` on a profile
+to keep up to three pre-booted, preflight-verified standby guests. Sandboxes
+claim a ready guest through the API; direct and CI profiles claim one when a
+matching `submit`/`enqueue`/discovery request arrives, then start the command
+or mint the runner registration. A CI standby never registers early. Standby
+guests are not started as jobs until claimed, respect `priority` and host
+budgets, and are rotated before they fall below half of `lifetime_secs`
+(minimum 120 seconds) remaining. The adaptive target follows the largest number
+of admitted requests arriving in any 60 seconds of the last 15 minutes. Claims
+count at claim time. Unclaimed standby creation never counts as demand. The
+target falls to zero after an idle window. Worker budgets, real demand and
+failure backoff still constrain replenishment. Without the adaptive flag,
+`warm_pool` stays a fixed target. `warm_pool` cannot be set on a repository
+discovery template profile.
 
 Compare `warm_pool_target` with `warm_pool` in the health report or use the
 `runner_fleet_warm_pool_target` and `runner_fleet_warm_pool_ready` gauges.

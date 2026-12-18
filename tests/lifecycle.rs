@@ -263,6 +263,57 @@ async fn one_vm_one_jit_one_session_and_verified_cleanup() {
 }
 
 #[tokio::test]
+async fn warm_pool_prewarms_ci_runner_and_registers_only_after_claim() {
+    let mut cfg = config();
+    cfg.profiles[0].warm_pool = 1;
+    let remote = Fake::default();
+    let mut c = Controller {
+        store: Store::memory().unwrap(),
+        backend: remote.clone(),
+    };
+    c.tick(&cfg, NOW).await.unwrap();
+    c.tick(&cfg, NOW + 1).await.unwrap();
+    c.tick(&cfg, NOW + 2).await.unwrap();
+    let warm = c
+        .store
+        .all()
+        .unwrap()
+        .into_iter()
+        .find(|l| l.key.starts_with("warm:"))
+        .unwrap();
+    assert_eq!(warm.phase, "running");
+    assert!(warm.runner_id.is_none());
+    assert!(
+        !remote
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| matches!(call.as_str(), "jit" | "launch")),
+        "a standby CI guest must not mint a runner registration before claim"
+    );
+
+    let claimed = c
+        .store
+        .enqueue_with_config(&cfg, &cfg.profiles[0], "ci-job-1")
+        .unwrap();
+    assert_eq!(claimed.id, warm.id);
+    assert_eq!(claimed.phase, "booted");
+    assert!(claimed.claimed_at.is_some());
+    assert!(claimed.command.is_none());
+
+    c.tick(&cfg, NOW + 3).await.unwrap();
+    let after = c.store.lease(&claimed.id).unwrap().unwrap();
+    assert_eq!(after.phase, "running");
+    assert!(after.runner_id.is_some());
+    assert!(after.session_id.is_some());
+    let r = remote.0.lock().unwrap();
+    assert_eq!(r.calls.iter().filter(|call| *call == "jit").count(), 1);
+    assert_eq!(r.calls.iter().filter(|call| *call == "launch").count(), 1);
+}
+
+#[tokio::test]
 async fn cancellation_of_queued_work_never_contacts_external_services() {
     let (cfg, mut c, remote) = setup();
     let id = c.store.all().unwrap()[0].id.clone();

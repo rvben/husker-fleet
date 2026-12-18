@@ -366,7 +366,7 @@ async fn create(
                     .iter()
                     .find(|p| p.sandbox && p.id == id && client.profiles.contains(&p.id))
                     .ok_or(Failure(StatusCode::FORBIDDEN, "profile_not_allowed"))?;
-                store.sandbox(profile, client, &request.key)
+                store.sandbox_with_config(config, profile, client, &request.key)
             }
             (None, Some(req)) if req.valid() => {
                 store.sandbox_matching(config, client, &request.key, req)

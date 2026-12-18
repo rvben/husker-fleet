@@ -17,6 +17,17 @@ pub struct Config {
     /// Named profile priorities resolved when the inventory is loaded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub priority_classes: BTreeMap<String, u8>,
+    /// Optional active-lease caps keyed by scheduler owner (`ApiClient.id`,
+    /// repository `owner/name`, or profile ID for anonymous/direct work).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_limits: BTreeMap<String, OwnerLimit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLimit {
+    /// Maximum non-queued leases this owner may hold at once.
+    pub max_active: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -222,8 +233,8 @@ pub struct Profile {
     /// Discover ready jobs instead of requiring an operator enqueue.
     #[serde(default)]
     pub automatic: bool,
-    /// Number of pre-booted, preflight-verified standby sandboxes to keep ready
-    /// for instant leasing. Only valid on `sandbox = true` profiles.
+    /// Number of pre-booted, preflight-verified standby guests to keep ready
+    /// for instant claiming by sandbox, direct or CI requests.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub warm_pool: u32,
     /// Use warm_pool as an upper bound on demand-driven standby capacity.
@@ -653,6 +664,18 @@ impl Config {
                 "priority classes require identifiers and priorities 0..=100"
             );
         }
+        for (owner, limit) in &self.owner_limits {
+            ensure!(
+                !owner.is_empty()
+                    && owner.len() <= 255
+                    && owner.chars().all(|c| c.is_ascii_graphic()),
+                "owner_limits keys must be non-empty printable owner identifiers of at most 255 characters"
+            );
+            ensure!(
+                (1..=256).contains(&limit.max_active),
+                "owner_limits max_active must be 1..=256"
+            );
+        }
         for profile in &self.profiles {
             if let Some(name) = &profile.priority_class {
                 ensure!(
@@ -826,8 +849,14 @@ impl Config {
             );
             if p.warm_pool > 0 {
                 ensure!(
-                    p.sandbox && p.warm_pool <= 64 && p.lifetime_secs >= 300,
-                    "warm_pool requires a sandbox profile with lifetime_secs >= 300 and warm_pool <= 64"
+                    p.warm_pool <= 64 && p.lifetime_secs >= 300,
+                    "warm_pool requires lifetime_secs >= 300 and warm_pool <= 64"
+                );
+                ensure!(
+                    self.repository_discovery
+                        .as_ref()
+                        .is_none_or(|d| { !d.template_ids().any(|template| template == &p.id) }),
+                    "warm_pool cannot be set on a repository discovery template"
                 );
             }
             if let Some(workflow_id) = p.github_workflow_run {
