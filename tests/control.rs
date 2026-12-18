@@ -158,6 +158,26 @@ fn owner_limits_block_warm_claim_until_capacity_frees() {
 }
 
 #[test]
+fn cache_volume_config_validation_rejects_unsafe_names() {
+    let mut config = example();
+    config.profiles[0].cache_volume = Some("cargo-cache".into());
+    config.validate().unwrap();
+    for bad in ["", ".hidden", "has/slash", "has space", &"x".repeat(65)] {
+        config.profiles[0].cache_volume = Some(bad.into());
+        assert!(config.validate().is_err(), "{bad}");
+    }
+    config.profiles[0].cache_volume = Some("cargo-cache".into());
+    config.profiles[0].sandbox = true;
+    config.profiles[0].direct = false;
+    config.profiles[0].repository.clear();
+    config.profiles[0].github_token_env.clear();
+    config.profiles[0].labels.clear();
+    config.profiles[0].automatic = false;
+    let err = config.validate().unwrap_err();
+    assert!(err.to_string().contains("cache_volume"), "{err}");
+}
+
+#[test]
 fn owner_limit_config_validation_and_limits() {
     let mut config = example();
     config

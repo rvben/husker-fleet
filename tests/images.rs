@@ -2,6 +2,7 @@
 use async_trait::async_trait;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::State,
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -1499,6 +1500,7 @@ async fn create_vm_http_body_uses_image_digest_instead_of_host_paths() {
     let mut legacy = Config::parse(include_str!("../fleet.example.toml")).unwrap();
     legacy.hosts[0].url = origin;
     legacy.hosts[0].token_env = "FLEET_HUSKER_TOKEN".into();
+    legacy.profiles[0].cache_volume = Some("fleet-cache".into());
     legacy.validate().unwrap();
     let mut legacy_store = Store::memory().unwrap();
     let legacy_profile = legacy.profiles[0].clone();
@@ -1511,6 +1513,7 @@ async fn create_vm_http_body_uses_image_digest_instead_of_host_paths() {
     let body = &recorded.last().unwrap().2;
     assert_eq!(body["rootfs_path"], legacy_profile.rootfs);
     assert_eq!(body["kernel_path"], legacy_profile.kernel);
+    assert_eq!(body["volume"], "fleet-cache");
     assert!(body.get("image_digest").is_none());
     server.abort();
 }
@@ -1998,4 +2001,203 @@ async fn image_bundle_builds_deterministic_manifest_and_valid_profile_field() {
     );
     assert!(relative_dir.path().join("bundle.tar").is_file());
     assert!(relative_dir.path().join("bundle.oci.json").is_file());
+}
+
+#[derive(Clone, Default)]
+struct PushRegistry {
+    blobs: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    manifests: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+}
+
+async fn push_registry_handler(
+    State(state): State<PushRegistry>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = uri.path();
+    if path == "/token" {
+        return Json(json!({"token": "push-token"})).into_response();
+    }
+    if headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        != Some("Bearer push-token")
+    {
+        let host = headers
+            .get("host")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("127.0.0.1");
+        let challenge = format!(
+            "Bearer realm=\"http://{host}/token\",service=\"registry\",scope=\"repository:fleet/agent:pull,push\""
+        );
+        return (StatusCode::UNAUTHORIZED, [("www-authenticate", challenge)]).into_response();
+    }
+    if method == Method::GET && path == "/v2/" {
+        return StatusCode::OK.into_response();
+    }
+    if method == Method::POST && path.ends_with("/blobs/uploads/") {
+        return (
+            StatusCode::ACCEPTED,
+            [("location", format!("{path}upload-1"))],
+        )
+            .into_response();
+    }
+    if method == Method::PUT
+        && path.contains("/blobs/uploads/")
+        && let Some(digest) = uri
+            .query()
+            .unwrap_or("")
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("digest="))
+    {
+        let digest = digest.replace("%3A", ":");
+        state.blobs.lock().unwrap().insert(digest, body.to_vec());
+        return StatusCode::CREATED.into_response();
+    }
+    if method == Method::PUT
+        && let Some((_, reference)) = path.rsplit_once("/manifests/")
+    {
+        state
+            .manifests
+            .lock()
+            .unwrap()
+            .insert(reference.to_owned(), body.to_vec());
+        return StatusCode::CREATED.into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+#[tokio::test]
+async fn image_publish_pushes_config_layer_manifest_and_cosign_signature() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use husker_fleet::publish::{ImagePublishArgs, SignAlgorithm, image_publish};
+    use ring::rand::SystemRandom;
+    use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
+
+    let state = PushRegistry::default();
+    let app = Router::new()
+        .fallback(push_registry_handler)
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let reference = format!("127.0.0.1:{}/fleet/agent", addr.port());
+
+    let dir = tempfile::tempdir().unwrap();
+    let rootfs = dir.path().join("rootfs.ext4");
+    let kernel = dir.path().join("vmlinux");
+    let layer = dir.path().join("bundle.tar");
+    let manifest = dir.path().join("bundle.oci.json");
+    std::fs::write(&rootfs, b"rootfs-bytes").unwrap();
+    std::fs::write(&kernel, b"kernel-bytes").unwrap();
+    ops::image_bundle(&ops::ImageBundleArgs {
+        rootfs,
+        kernel,
+        initrd: None,
+        marker: "agent-box-v1".into(),
+        arch: husker_fleet::config::Architecture::X64,
+        output: layer.clone(),
+        oci_manifest: manifest.clone(),
+        reference: reference.clone(),
+    })
+    .unwrap();
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key = keypair.public_key().as_ref().to_vec();
+    let key_path = dir.path().join("signing.pem");
+    std::fs::write(
+        &key_path,
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            STANDARD.encode(pkcs8.as_ref())
+        ),
+    )
+    .unwrap();
+    let summary = image_publish(&ImagePublishArgs {
+        oci_manifest: manifest.clone(),
+        layer: layer.clone(),
+        reference: reference.clone(),
+        sign_key: key_path,
+        sign_algorithm: SignAlgorithm::Ed25519,
+        registry_token: None,
+        registry_username: None,
+        registry_password: None,
+    })
+    .await
+    .unwrap();
+
+    let manifest_bytes = std::fs::read(&manifest).unwrap();
+    let manifest_digest = format!(
+        "sha256:{}",
+        ring::digest::digest(&ring::digest::SHA256, &manifest_bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(summary.manifest_digest, manifest_digest);
+    assert_eq!(
+        summary.image,
+        format!("oci://{reference}@{manifest_digest}")
+    );
+    assert_eq!(
+        summary.signature_tag,
+        format!(
+            "sha256-{}.sig",
+            manifest_digest.strip_prefix("sha256:").unwrap()
+        )
+    );
+
+    {
+        let blobs = state.blobs.lock().unwrap();
+        assert_eq!(
+            blobs["sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"],
+            b"{}"
+        );
+        let layer_digest = format!("sha256:{}", ops::sha256_file(&layer).unwrap());
+        assert_eq!(blobs[&layer_digest], std::fs::read(&layer).unwrap());
+    }
+    let manifests = state.manifests.lock().unwrap().clone();
+    assert_eq!(manifests[&manifest_digest], manifest_bytes);
+    let signature_manifest: Value =
+        serde_json::from_slice(&manifests[&summary.signature_tag]).unwrap();
+    let layer = &signature_manifest["layers"][0];
+    let payload_digest = layer["digest"].as_str().unwrap().to_owned();
+    let signature_b64 = layer["annotations"]["dev.cosignproject.cosign/signature"]
+        .as_str()
+        .unwrap();
+    let payload = state.blobs.lock().unwrap()[&payload_digest].clone();
+    let payload_json: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(
+        payload_json["critical"]["image"]["docker-manifest-digest"],
+        manifest_digest
+    );
+    let signature = STANDARD.decode(signature_b64).unwrap();
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(&payload, &signature)
+        .expect("published signature verifies over the payload");
+
+    // A mismatched layer is refused before any registry request.
+    let wrong_layer = dir.path().join("wrong.tar");
+    std::fs::write(&wrong_layer, b"not-the-layer").unwrap();
+    let err = image_publish(&ImagePublishArgs {
+        oci_manifest: manifest,
+        layer: wrong_layer,
+        reference,
+        sign_key: dir.path().join("signing.pem"),
+        sign_algorithm: SignAlgorithm::Ed25519,
+        registry_token: None,
+        registry_username: None,
+        registry_password: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("layer"), "{err}");
+    server.abort();
 }

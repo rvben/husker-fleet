@@ -417,7 +417,15 @@ impl<B: Backend> Controller<B> {
                 && lease
                     .deadline
                     .is_some_and(|d| d < now.saturating_add(min_rem));
-            if drifted_or_removed || host_unhealthy || stale {
+            let real_volume_demand = lease.profile.cache_volume.as_deref().is_some_and(|volume| {
+                leases.iter().any(|other| {
+                    other.phase == "queued"
+                        && !other.cancelled
+                        && !other.key.starts_with("warm:")
+                        && other.profile.cache_volume.as_deref() == Some(volume)
+                })
+            });
+            if drifted_or_removed || host_unhealthy || stale || real_volume_demand {
                 let _ = self.store.cancel_unclaimed_warm(&lease.id);
             }
         }
@@ -672,6 +680,7 @@ impl<B: Backend> Controller<B> {
                         && !self.store.quarantined(&h.id)?
                         && !self.store.host_circuit_open(&h.id, now)?
                         && !self.store.worker_memory_blocked(h, p.memory_mib, now)?
+                        && !crate::store::placement::cache_volume_busy(&leases, &h.id, p)
                     {
                         eligible_hosts.push((h, p));
                     }
@@ -1092,6 +1101,7 @@ impl<B: Backend> Controller<B> {
                         && !self.store.quarantined(&h.id)?
                         && !self.store.host_circuit_open(&h.id, now)?
                         && !self.store.worker_memory_blocked(h, p.memory_mib, now)?
+                        && !crate::store::placement::cache_volume_busy(&leases, &h.id, p)
                     {
                         candidates.push((h, p));
                     }

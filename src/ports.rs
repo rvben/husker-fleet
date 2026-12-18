@@ -1364,6 +1364,9 @@ impl Backend for HttpBackend {
             l.profile.compatible_with(h),
             "incompatible guest and host platforms"
         );
+        if let Some(volume) = &l.profile.cache_volume {
+            body["volume"] = json!(volume);
+        }
         if let Some(deny) = &l.profile.public_egress_deny {
             body["network"] = json!("public");
             body["public_egress_deny"] = json!(deny);

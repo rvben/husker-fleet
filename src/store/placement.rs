@@ -148,6 +148,19 @@ pub(super) fn usage(leases: &[Lease], host: &Host) -> Usage {
     used
 }
 
+pub(crate) fn cache_volume_busy(leases: &[Lease], host_id: &str, profile: &Profile) -> bool {
+    profile.cache_volume.as_deref().is_some_and(|volume| {
+        leases.iter().any(|lease| {
+            !lease.terminal()
+                && lease
+                    .host
+                    .as_ref()
+                    .is_some_and(|assigned| assigned.id == host_id)
+                && lease.profile.cache_volume.as_deref() == Some(volume)
+        })
+    })
+}
+
 fn drained(db: &Connection, host: &str) -> Result<bool> {
     Ok(db
         .query_row("SELECT drained FROM drains WHERE host=?1", [host], |r| {
@@ -193,6 +206,8 @@ pub(super) fn evaluate<'a>(
                 "circuit_open"
             } else if Store::memory_blocked(db, h, p.memory_mib, now)? {
                 "memory_backoff"
+            } else if cache_volume_busy(leases, &h.id, p) {
+                "cache_volume_busy"
             } else if used.slots >= u64::from(h.slots) {
                 "no_slots"
             } else if cpu > u64::from(h.cpus) {

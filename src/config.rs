@@ -186,6 +186,11 @@ pub struct Profile {
     /// Operator-declared tools or features available in this sandbox image.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Named Husker persistent volume attached to each lease and auto-mounted
+    /// at `/data` inside the guest. Leases using the same volume serialize per
+    /// host; create the volume on each serving worker with `husker volume create`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_volume: Option<String>,
     /// A sandbox ends unless its client renews it within this many seconds,
     /// so a client that is gone does not hold a guest for the whole lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +502,7 @@ impl Profile {
             && self.capabilities == other.capabilities
             && self.egress_https == other.egress_https
             && self.public_egress_deny == other.public_egress_deny
+            && self.cache_volume == other.cache_volume
             && self.image == other.image
             && self.image_trust == other.image_trust
             && self.image_pull_timeout_secs == other.image_pull_timeout_secs
@@ -843,6 +849,26 @@ impl Config {
                 p.capabilities.is_empty() || (p.sandbox && valid_capabilities(&p.capabilities)),
                 "capabilities require a sandbox and at most 32 unique identifiers"
             );
+            if let Some(volume) = &p.cache_volume {
+                ensure!(
+                    p.os == GuestOs::Linux && !p.sandbox,
+                    "cache_volume requires a Linux direct or CI profile (never a sandbox)"
+                );
+                ensure!(
+                    self.repository_discovery
+                        .as_ref()
+                        .is_none_or(|d| { !d.template_ids().any(|template| template == &p.id) }),
+                    "cache_volume cannot be set on a repository discovery template"
+                );
+                ensure!(
+                    !volume.is_empty()
+                        && volume.len() <= 64
+                        && !volume.starts_with('.')
+                        && volume.bytes().all(|byte| byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'-' | b'_' | b'.')),
+                    "cache_volume must be a Husker volume name of 1-64 characters ([A-Za-z0-9._-], not starting with '.')"
+                );
+            }
             ensure!(
                 !p.adaptive_warm_pool || p.warm_pool > 0,
                 "adaptive_warm_pool requires a positive warm_pool limit"

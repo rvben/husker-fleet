@@ -47,6 +47,37 @@ fn spreads_cross_repository_burst_instead_of_filling_first_host() {
 }
 
 #[test]
+fn cache_volume_serializes_leases_on_one_host_without_blocking_other_profiles() {
+    let mut c = config();
+    let mut cached = c.profiles[0].clone();
+    cached.cache_volume = Some("cargo-cache".into());
+    cached.hosts = vec!["a".into()];
+    let mut other = cached.clone();
+    other.id = "other-profile".into();
+    other.cache_volume = None;
+    c.profiles = vec![cached.clone(), other.clone()];
+    let mut s = Store::memory().unwrap();
+    let first = s.enqueue(&cached, "first").unwrap();
+    let second = s.enqueue(&cached, "second").unwrap();
+    s.enqueue(&other, "other").unwrap();
+    s.admit(&c, NOW).unwrap();
+    let first = s.lease(&first.id).unwrap().unwrap();
+    let second = s.lease(&second.id).unwrap().unwrap();
+    assert_eq!(first.phase, "reserved");
+    assert_eq!(second.phase, "queued");
+    assert_eq!(second.placement["a"].reason, "cache_volume_busy");
+    let other = s.all().unwrap().pop().unwrap();
+    assert_eq!(other.phase, "reserved");
+
+    let mut finished = first;
+    finished.phase = "finished".into();
+    finished.outcome = Some("runner_exited".into());
+    s.save(&finished).unwrap();
+    s.admit(&c, NOW + 1).unwrap();
+    assert_eq!(s.lease(&second.id).unwrap().unwrap().phase, "reserved");
+}
+
+#[test]
 fn owner_limits_cap_active_repository_leases_and_unblock_when_one_finishes() {
     let mut c = config();
     c.owner_limits

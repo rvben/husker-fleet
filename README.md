@@ -175,13 +175,25 @@ husker-fleet image bundle --rootfs /var/lib/husker/fleet-linux-v3/rootfs.ext4 \
 ```
 
 The command prints the OCI manifest digest and a ready-to-paste `image` field.
-Publish the tar as the single layer of the OCI artifact with media types
-`application/vnd.oci.image.manifest.v1+json` /
-`application/vnd.husker.boot-bundle.v1+json` /
-`application/vnd.husker.boot-bundle.v1.tar`, and attach a cosign simple-signing
-signature over the OCI manifest digest (`sha256-<manifest-hex>.sig` tag,
-`dev.cosignproject.cosign/signature` annotation) with the release key. Configure
-the worker locally with the registry allowlist, credentials if needed, and the
+Publish and sign the artifact in one step with `image publish`. Create a PKCS#8
+signing key once (`openssl genpkey -algorithm ed25519 -out release-signing.pem`,
+or `-algorithm ec -pkeyopt ec_paramgen_curve:P-256` for ECDSA) and provide
+registry credentials through environment variables: `FLEET_REGISTRY_TOKEN`, or
+`FLEET_REGISTRY_USERNAME` and `FLEET_REGISTRY_PASSWORD`. The command pushes the
+empty config, deterministic layer and OCI manifest, signs the manifest digest
+with the cosign simple-signing payload, and uploads the signature artifact at
+`sha256-<manifest-hex>.sig`:
+
+```sh
+FLEET_REGISTRY_USERNAME=... FLEET_REGISTRY_PASSWORD=... \
+husker-fleet image publish \
+  --oci-manifest fleet-linux-v3.oci.json --layer fleet-linux-v3.tar \
+  --reference registry.example/fleet/fleet-linux-v3 \
+  --sign-key release-signing.pem --sign-algorithm ed25519
+```
+
+The key algorithm must match the worker trust policy entry. Configure the
+worker locally with the registry allowlist, credentials if needed, and the
 named trust policy (never put keys or registry credentials in the Fleet
 inventory):
 
@@ -219,6 +231,29 @@ the new profile has completed its trial; after retiring it, wait out the
 configured age and run `image prune --host HOST --live`. Unsigned `https://`
 archives work for air-gapped origins without `image_trust`; they cannot be
 combined with a named trust policy.
+
+## Persistent build caches
+
+Linux direct and CI profiles may set `cache_volume = "NAME"` to attach a named
+Husker persistent volume to each lease. Pre-create the volume on every worker
+that serves the profile, with the same name, for example:
+
+```sh
+husker volume create fleet-linux-cache --size 20G
+```
+
+The Husker guest agent auto-mounts `/dev/vdb` at `/data`; jobs can point
+`CARGO_HOME`, package caches or Docker data at `/data`. Volume writes are
+flushed and unmounted during normal teardown. A volume can be attached to only
+one VM at a time, so Fleet serializes leases sharing the same `cache_volume`
+per host with placement reason `cache_volume_busy`; different hosts keep
+independent caches under the same name and can run concurrently. Configure the
+cache path inside the guest through the job environment or runner setup.
+
+Cache volumes are writable and persist across leases. Use them only for
+profiles whose jobs belong to the same trust boundary, use distinct volumes
+for untrusted or dependency jobs, and never set `cache_volume` on sandbox
+profiles or repository discovery templates (validation rejects both).
 
 ## Add a local worker
 

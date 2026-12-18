@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod notify;
 pub mod ops;
 pub mod ports;
+pub mod publish;
 pub mod sandbox;
 pub mod store;
 pub mod tui;

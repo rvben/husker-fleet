@@ -39,6 +39,11 @@ lifetime_secs = 1800
 labels = ["fleet-pilot-linux"]
 runner_user = "runner"
 image_marker = "fleet-linux-v1"
+# Persistent cache disk mounted at /data in the guest (Linux direct/CI only).
+# Pre-create the named volume on every serving worker with
+# `husker volume create cache-name --size 20G`. Leases using one volume
+# serialize per host; use separate volumes across trust boundaries.
+# cache_volume = "fleet-linux-cache"
 
 # Only for a purpose-built delivery profile on an isolated Linux worker.
 # Set all of the site's public WAN addresses. This address is an example.

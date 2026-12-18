@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use husker_fleet::{
     client,
@@ -6,6 +6,7 @@ use husker_fleet::{
     controller::Controller,
     demand, display, health, insights, mcp, notify, ops,
     ports::{HttpBackend, ImageCall},
+    publish::{ImagePublishArgs, SignAlgorithm, image_publish, render_publish_summary},
     store::Store,
     tui, ui, webhook,
 };
@@ -293,6 +294,33 @@ enum ImageAction {
         /// Registry/repository without a digest, e.g. ghcr.io/rvben/agent-box.
         #[arg(long)]
         reference: String,
+    },
+    /// Publish and sign a boot bundle as an OCI artifact with a cosign simple-signing signature.
+    Publish {
+        /// OCI manifest file produced by `image bundle`.
+        #[arg(long)]
+        oci_manifest: PathBuf,
+        /// Deterministic bundle tar layer produced by `image bundle`.
+        #[arg(long)]
+        layer: PathBuf,
+        /// Registry/repository without a digest or scheme, e.g. registry.example/fleet/agent-box.
+        #[arg(long)]
+        reference: String,
+        /// PKCS#8 PEM or DER private key used to sign the manifest digest.
+        #[arg(long)]
+        sign_key: PathBuf,
+        /// Signing key algorithm (must match the worker trust policy).
+        #[arg(long, value_enum, default_value_t = SignAlgorithm::Ed25519)]
+        sign_algorithm: SignAlgorithm,
+        /// Environment variable holding a static registry bearer token.
+        #[arg(long, default_value = "FLEET_REGISTRY_TOKEN")]
+        registry_token_env: String,
+        /// Environment variable holding a registry username.
+        #[arg(long, default_value = "FLEET_REGISTRY_USERNAME")]
+        registry_username_env: String,
+        /// Environment variable holding a registry password.
+        #[arg(long, default_value = "FLEET_REGISTRY_PASSWORD")]
+        registry_password_env: String,
     },
     /// List cached images across hosts serving image profiles (GET only).
     Status,
@@ -583,6 +611,59 @@ async fn main() -> Result<()> {
             reference: reference.clone(),
         })?;
         print!("{summary}");
+        return Ok(());
+    }
+    if let Command::Image {
+        action:
+            ImageAction::Publish {
+                ref oci_manifest,
+                ref layer,
+                ref reference,
+                ref sign_key,
+                sign_algorithm,
+                ref registry_token_env,
+                ref registry_username_env,
+                ref registry_password_env,
+            },
+    } = cli.command
+    {
+        let optional_env = |name: &str| -> Result<Option<String>> {
+            ensure!(
+                !name.is_empty() && !name.contains('=') && !name.contains('\0'),
+                "invalid environment variable name"
+            );
+            match std::env::var(name) {
+                Ok(value) if value.is_empty() => Ok(None),
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    bail!("environment variable {name} is not valid UTF-8")
+                }
+            }
+        };
+        let registry_token = optional_env(registry_token_env)?;
+        let registry_username = optional_env(registry_username_env)?;
+        let registry_password = optional_env(registry_password_env)?;
+        ensure!(
+            registry_username.is_some() == registry_password.is_some(),
+            "registry username and password environment variables must be set together"
+        );
+        let summary = image_publish(&ImagePublishArgs {
+            oci_manifest: oci_manifest.clone(),
+            layer: layer.clone(),
+            reference: reference.clone(),
+            sign_key: sign_key.clone(),
+            sign_algorithm,
+            registry_token,
+            registry_username,
+            registry_password,
+        })
+        .await?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else {
+            print!("{}", render_publish_summary(&summary));
+        }
         return Ok(());
     }
     if let Command::Onboard(input) = cli.command {
@@ -904,7 +985,11 @@ async fn main() -> Result<()> {
         | Command::Sandbox { .. }
         | Command::Webhook { .. } => unreachable!(),
         Command::Image { action } => match action {
-            ImageAction::Build { .. } | ImageAction::Bundle { .. } => unreachable!(),
+            ImageAction::Build { .. }
+            | ImageAction::Bundle { .. }
+            | ImageAction::Publish { .. } => {
+                unreachable!()
+            }
             ImageAction::Status => {
                 let config = load(&cli.config)?;
                 let backend = HttpBackend::configured(&config)?;
