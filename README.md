@@ -154,6 +154,68 @@ Use `--capability NAME` for tools declared by the image operator. The
 [matching rules](docs/sandbox-api.md#match-a-sandbox) also apply to the MCP
 tools `sandbox_capacity` and `sandbox_create`.
 
+## Migrate a Linux profile to a boot bundle
+
+Workers running Husker with the image-store contract (`capabilities.images == 1`)
+can pull and verify a digest-pinned boot bundle instead of reading host paths.
+Prepare the bootable root filesystem as before, then package the rootfs, kernel
+and optional initrd into a deterministic tar and OCI manifest:
+
+```sh
+husker-fleet image bundle --rootfs /var/lib/husker/fleet-linux-v3/rootfs.ext4 \
+  --kernel /var/lib/husker/kernels/vmlinux \
+  --initrd /var/lib/husker/kernels/initramfs-x86_64-virt.gz \
+  --marker fleet-linux-v3 --arch x64 --output fleet-linux-v3.tar \
+  --oci-manifest fleet-linux-v3.oci.json \
+  --reference registry.example/fleet/fleet-linux-v3
+```
+
+The command prints the OCI manifest digest and a ready-to-paste `image` field.
+Publish the tar as the single layer of the OCI artifact with media types
+`application/vnd.oci.image.manifest.v1+json` /
+`application/vnd.husker.boot-bundle.v1+json` /
+`application/vnd.husker.boot-bundle.v1.tar`, and attach a cosign simple-signing
+signature over the OCI manifest digest (`sha256-<manifest-hex>.sig` tag,
+`dev.cosignproject.cosign/signature` annotation) with the release key. Configure
+the worker locally with the registry allowlist, credentials if needed, and the
+named trust policy (never put keys or registry credentials in the Fleet
+inventory):
+
+```toml
+[image_store]
+allowed_registries = ["registry.example"]
+
+[image_store.trust_policies.production]
+[[image_store.trust_policies.production.keys]]
+subject = "release-bot"
+issuer = "local-ci"
+algorithm = "ed25519"
+public_key = "0123...64-lowercase-hex-chars"
+```
+
+Restart the worker, then change a Linux profile from `rootfs`/`kernel`/`initrd`
+to the pinned reference and policy:
+
+```toml
+[[profiles]]
+id = "private-linux"
+# Keep the previous path-based profile under another ID during migration.
+image = "oci://registry.example/fleet/fleet-linux-v3@sha256:..."
+image_trust = "production"
+image_pull_timeout_secs = 300
+# remaining public metadata fields unchanged
+```
+
+Validate and pre-pull before switching workload IDs: `probe` must report
+`image_api: true`, the policy in `image_policies` and no
+`image_policy_missing`; `husker-fleet image ensure --profile private-linux
+--live` must return `present`, and `image status` must show the policy check
+`verified`. A legacy path-based profile can coexist on the same worker until
+the new profile has completed its trial; after retiring it, wait out the
+configured age and run `image prune --host HOST --live`. Unsigned `https://`
+archives work for air-gapped origins without `image_trust`; they cannot be
+combined with a named trust policy.
+
 ## Add a local worker
 
 Point `onboard` at a trusted worker over HTTPS or a private loopback tunnel.
