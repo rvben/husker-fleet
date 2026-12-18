@@ -6,6 +6,10 @@
 # interactive = 90
 # batch = 20
 #
+# Probe quarantined workers after this cooldown and clear quarantine/circuit
+# state when their inventory answers. Drained workers stay drained.
+# auto_resume_quarantined_secs = 300
+#
 # Optional active-lease caps keyed by scheduler owner: an API client ID, a
 # GitHub/Gitea repository (owner/repo), or a profile ID for direct/anonymous
 # work. Queued requests wait with reason "owner_limit" until an active lease

@@ -1318,6 +1318,12 @@ impl Store {
         Self::quarantined_on(&self.conn, host)
     }
 
+    pub fn quarantine_since(&self, host: &str) -> Result<Option<i64>> {
+        Ok(self
+            .observation_value(&format!("health:quarantine:{host}"))?
+            .and_then(|value| value["since"].as_i64()))
+    }
+
     pub(crate) fn quarantined_on(conn: &Connection, host: &str) -> Result<bool> {
         Ok(conn
             .query_row(
@@ -1553,6 +1559,66 @@ impl Store {
                 continue;
             }
             let candidate = pending[i].take();
+            let claimed_profile = candidate.unwrap_or(&leases[i].profile).clone();
+            if !is_warm
+                && let Some(warm_id) = placement::warm(&tx, &leases, &claimed_profile, now)?
+                    .map(|lease| lease.id.clone())
+                && let Some(warm_index) = leases.iter().position(|lease| lease.id == warm_id)
+            {
+                let mut warm = leases[warm_index].clone();
+                let mut updated = leases[i].clone();
+                updated.profile = claimed_profile.clone();
+                updated.name = warm.name.clone();
+                updated.owner = warm.owner.clone();
+                updated.host = warm.host.clone();
+                updated.vm_id = warm.vm_id.clone();
+                updated.deadline = warm.deadline;
+                updated.reserved_at = Some(now);
+                updated.phase = "booted".into();
+                updated.phase_changed_at = Some(now);
+                updated.claimed_at = Some(now);
+                updated.running_since = None;
+                updated.issue = None;
+                updated.image_started_at = None;
+                updated.image_retry_at = None;
+                updated.image_retries = 0;
+                updated.image_missing_polls = 0;
+                updated.image_polling = false;
+                updated.image_retry_requested = false;
+                updated.placement = placement::warm_claim(
+                    &claimed_profile,
+                    warm.host
+                        .as_ref()
+                        .map(|host| host.id.as_str())
+                        .unwrap_or_default(),
+                );
+                let alternatives = std::mem::take(&mut rejected[i]);
+                updated.record_decision(now, alternatives);
+
+                warm.phase = "finished".into();
+                warm.outcome = Some("claimed".into());
+                warm.finished_at = Some(now);
+                warm.phase_changed_at = Some(now);
+                warm.issue = None;
+
+                tx.execute(
+                    "UPDATE leases SET payload=?1 WHERE id=?2",
+                    params![serde_json::to_string(&warm)?, warm.id],
+                )?;
+                tx.execute(
+                    "UPDATE leases SET payload=?1 WHERE id=?2",
+                    params![serde_json::to_string(&updated)?, updated.id],
+                )?;
+                if let Some(count) = active_by_owner.get_mut("__warm_pool__") {
+                    *count = count.saturating_sub(1);
+                }
+                *active_by_owner
+                    .entry(Self::queue_owner_key(&updated).to_owned())
+                    .or_default() += 1;
+                leases[warm_index] = warm;
+                leases[i] = updated;
+                continue;
+            }
             let (best, decisions) = placement::evaluate(
                 &tx,
                 config,

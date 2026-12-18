@@ -21,6 +21,11 @@ pub struct Config {
     /// repository `owner/name`, or profile ID for anonymous/direct work).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owner_limits: BTreeMap<String, OwnerLimit>,
+    /// When set, a quarantined host is probed after this many seconds and
+    /// cleared automatically if its worker inventory answers. Drained hosts
+    /// stay drained. Disabled when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume_quarantined_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,6 +685,12 @@ impl Config {
             ensure!(
                 (1..=256).contains(&limit.max_active),
                 "owner_limits max_active must be 1..=256"
+            );
+        }
+        if let Some(secs) = self.auto_resume_quarantined_secs {
+            ensure!(
+                (1..=86400).contains(&secs),
+                "auto_resume_quarantined_secs must be 1..=86400"
             );
         }
         for profile in &self.profiles {

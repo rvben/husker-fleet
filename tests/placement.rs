@@ -47,6 +47,50 @@ fn spreads_cross_repository_burst_instead_of_filling_first_host() {
 }
 
 #[test]
+fn placement_prefers_worker_with_cached_profile_image() {
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let image = format!("oci://registry.example/fleet/agent@{digest}");
+    let mut c = config();
+    c.profiles[0].image = Some(image.clone());
+    let mut s = Store::memory().unwrap();
+    s.observation(
+        &format!("image:b:{}", c.profiles[0].id),
+        &serde_json::json!({"digest": digest, "state": "present"}),
+    )
+    .unwrap();
+    s.enqueue(&c.profiles[0], "cached").unwrap();
+    s.admit(&c, NOW).unwrap();
+    let lease = s.all().unwrap().pop().unwrap();
+    assert_eq!(lease.host.as_ref().unwrap().id, "b");
+    assert_eq!(lease.placement["b"].reason, "selected");
+    assert_eq!(
+        lease.placement["b"].selection.as_deref(),
+        Some("image_cached")
+    );
+    assert!(lease.placement["b"].image_cached);
+
+    // An observation for a different digest is not a cache hit.
+    let mut c2 = config();
+    c2.profiles[0].image = Some(image);
+    let mut s2 = Store::memory().unwrap();
+    s2.observation(
+        &format!("image:b:{}", c2.profiles[0].id),
+        &serde_json::json!({
+            "digest": format!("sha256:{}", "b".repeat(64)),
+            "state": "present"
+        }),
+    )
+    .unwrap();
+    s2.enqueue(&c2.profiles[0], "not-cached").unwrap();
+    s2.admit(&c2, NOW).unwrap();
+    assert_eq!(
+        s2.all().unwrap().pop().unwrap().host.unwrap().id,
+        "a",
+        "tie returns to deterministic host order when the cached digest differs"
+    );
+}
+
+#[test]
 fn cache_volume_serializes_leases_on_one_host_without_blocking_other_profiles() {
     let mut c = config();
     let mut cached = c.profiles[0].clone();

@@ -194,6 +194,7 @@ impl<B: Backend> Controller<B> {
         let started = std::time::Instant::now();
         config.validate()?;
         self.store.check_host_origins(config)?;
+        self.probe_quarantined_hosts(config, now).await?;
         let unfinished: Vec<String> = self
             .store
             .all()?
@@ -368,6 +369,30 @@ impl<B: Backend> Controller<B> {
                 .admit_with_exclusions(config, admit_now, &excluded)?;
             self.preempt_warm_for_demand(&eligible, admit_now)?;
             self.preempt_sandboxes_for_demand(&eligible, admit_now)?;
+        }
+        Ok(())
+    }
+
+    /// Probe hosts quarantined long enough according to inventory policy and
+    /// clear quarantine/circuit state when the worker answers. Never lifts an
+    /// operator drain.
+    async fn probe_quarantined_hosts(&mut self, config: &Config, now: i64) -> Result<()> {
+        let Some(cooldown) = config.auto_resume_quarantined_secs else {
+            return Ok(());
+        };
+        let cooldown = i64::try_from(cooldown)?;
+        for host in &config.hosts {
+            if !self.store.quarantined(&host.id)? {
+                continue;
+            }
+            let since = self.store.quarantine_since(&host.id)?.unwrap_or(now);
+            if now < since.saturating_add(cooldown) {
+                continue;
+            }
+            if self.backend.inventory(host).await.is_ok() {
+                self.store.clear_quarantine(&host.id)?;
+                self.store.clear_host_circuit(&host.id)?;
+            }
         }
         Ok(())
     }

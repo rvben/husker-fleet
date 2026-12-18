@@ -85,7 +85,9 @@ Workers can carry `labels` and hard `taints`; profiles choose workers with
 `host_selector` and `tolerations`. A profile with `spread = true` prefers a
 worker without another active lease of the same owner when one is available.
 Profiles may name a `priority_class` from `[priority_classes]` instead of a
-numeric `priority`. `[owner_limits."OWNER"]` with `max_active = N` caps active
+numeric `priority`. Placement prefers an eligible worker whose latest image
+observation reports the profile digest `present` (`selection: "image_cached"`)
+before comparing projected load. `[owner_limits."OWNER"]` with `max_active = N` caps active
 leases per scheduler owner (API client ID, repository `owner/repo`, or profile
 ID for anonymous/direct work); queued requests wait with placement reason
 `owner_limit` until an active lease finishes, and never preempt warm standbys
@@ -100,10 +102,14 @@ When a queued request still cannot fit, Fleet preempts idle standby VMs and
 then cancels claimed running sandboxes of strictly lower priority on a fitting
 healthy worker; their outcome is `preempted`. Host-attributable provisioning
 failures trip the temporary circuit breaker and five consecutive failures
-quarantine the worker until `resume`. `drain HOST --deadline-secs N` also ends
+quarantine the worker until `resume`. Set `auto_resume_quarantined_secs = N` to
+probe a quarantined worker after that cooldown and clear quarantine/circuit
+state when its inventory answers (drains remain in place). `drain HOST --deadline-secs N` also ends
 remaining leases on that worker once the deadline passes (outcome `drained`);
-a plain `drain` clears any deadline. `resume` clears drain, circuit and
-quarantine state.
+`drain HOST --wait [--wait-timeout-secs N]` blocks until the live controller
+has cleaned up every lease assigned to that host, for rolling maintenance
+(default timeout 300 seconds). A plain `drain` clears any deadline. `resume`
+clears drain, circuit and quarantine state.
 
 Linux profiles can replace `rootfs`/`kernel`/`initrd` with a digest-pinned
 `image = "oci://registry/repo@sha256:..."` boot bundle (or an unsigned

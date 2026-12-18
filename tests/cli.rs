@@ -122,6 +122,65 @@ fn cli(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn drain_wait_times_out_and_then_returns_after_active_leases_finish() {
+    use husker_fleet::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(cli(dir.path(), &["init"]).status.success());
+    let submitted = cli(dir.path(), &["enqueue", "linux-smoke", "--key", "active"]);
+    assert!(submitted.status.success());
+    let lease: Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let id = lease["id"].as_str().unwrap();
+    let config: husker_fleet::config::Config =
+        toml::from_str(include_str!("../fleet.example.toml")).unwrap();
+    let mut store = Store::open(&dir.path().join("state")).unwrap();
+    store.admit(&config, 2_000_000_000).unwrap();
+
+    let timed_out = cli(
+        dir.path(),
+        &[
+            "drain",
+            "linux-pilot",
+            "--wait",
+            "--wait-timeout-secs",
+            "1",
+            "--json",
+        ],
+    );
+    assert!(!timed_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&timed_out.stderr).contains("timed out waiting for 1 active lease"),
+        "{}",
+        String::from_utf8_lossy(&timed_out.stderr)
+    );
+    assert!(store.drained("linux-pilot").unwrap());
+
+    let mut finished = store.lease(id).unwrap().unwrap();
+    finished.phase = "finished".into();
+    finished.outcome = Some("runner_exited".into());
+    store.save(&finished).unwrap();
+    let waited = cli(
+        dir.path(),
+        &[
+            "drain",
+            "linux-pilot",
+            "--wait",
+            "--wait-timeout-secs",
+            "2",
+            "--json",
+        ],
+    );
+    assert!(
+        waited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&waited.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(summary["host"], "linux-pilot");
+    assert_eq!(summary["active_leases"], 0);
+    assert!(store.drained("linux-pilot").unwrap());
+}
+
+#[test]
 fn inventory_validation_does_not_create_state_or_need_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let out = cli(dir.path(), &["check"]);

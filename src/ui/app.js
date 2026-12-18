@@ -449,6 +449,7 @@
     owner_spread: "Another eligible worker is free of this owner's leases.",
     owner_limit: "This owner has reached its max_active lease limit.",
     cache_volume_busy: "Another active lease on this worker is using the same cache volume.",
+    warm_claim: "Claimed a ready pre-warmed standby guest.",
     memory_backoff: "The worker refused memory. Wait for backoff or reduce the request.",
     insufficient_memory: "Review memory requests and available capacity.",
     insufficient_cpu: "Review CPU requests and available capacity.",

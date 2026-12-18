@@ -70,6 +70,8 @@ pub struct Candidate {
     pub owner_leases: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_load: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_cached: bool,
 }
 
 pub type Placement = BTreeMap<String, Candidate>;
@@ -161,6 +163,25 @@ pub(crate) fn cache_volume_busy(leases: &[Lease], host_id: &str, profile: &Profi
     })
 }
 
+fn image_cached(db: &Connection, host: &str, profile: &Profile) -> Result<bool> {
+    let Some(digest) = profile.image_digest() else {
+        return Ok(false);
+    };
+    let key = format!("image:{host}:{}", profile.id);
+    let raw: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(false);
+    };
+    Ok(value["digest"].as_str() == Some(digest) && value["state"].as_str() == Some("present"))
+}
+
 fn drained(db: &Connection, host: &str) -> Result<bool> {
     Ok(db
         .query_row("SELECT drained FROM drains WHERE host=?1", [host], |r| {
@@ -181,11 +202,12 @@ pub(super) fn evaluate<'a>(
 ) -> Result<(Option<&'a Host>, Placement)> {
     let spread = p.spread.then_some(owner_key).flatten();
     let mut decisions = Placement::new();
-    let mut eligible: Vec<(&'a Host, (u64, u64), u32)> = Vec::new();
+    let mut eligible: Vec<(&'a Host, (u64, u64), u32, bool)> = Vec::new();
     for id in &p.hosts {
         let host = config.hosts.iter().find(|h| h.id == *id);
         let mut projected_load = None;
         let mut owner_leases = None;
+        let mut cached_image = false;
         let reason = if let Some(reason) = excluded.get(id) {
             *reason
         } else if let Some(h) = host {
@@ -241,8 +263,9 @@ pub(super) fn evaluate<'a>(
                 if spread.is_some() {
                     owner_leases = Some(conflicts);
                 }
+                cached_image = image_cached(db, &h.id, p)?;
                 projected_load = Some(score);
-                eligible.push((h, score, conflicts));
+                eligible.push((h, score, conflicts, cached_image));
                 "eligible"
             }
         } else {
@@ -257,14 +280,15 @@ pub(super) fn evaluate<'a>(
                 median_seconds: None,
                 owner_leases,
                 projected_load,
+                image_cached: cached_image,
             },
         );
     }
     if spread.is_some()
-        && let Some(min_conflicts) = eligible.iter().map(|(_, _, conflicts)| *conflicts).min()
+        && let Some(min_conflicts) = eligible.iter().map(|(_, _, conflicts, _)| *conflicts).min()
         && min_conflicts == 0
     {
-        for (host, _, conflicts) in &eligible {
+        for (host, _, conflicts, _) in &eligible {
             if *conflicts > 0
                 && let Some(candidate) = decisions.get_mut(&host.id)
             {
@@ -275,19 +299,27 @@ pub(super) fn evaluate<'a>(
     }
     let best = eligible
         .into_iter()
-        .filter(|(h, _, _)| {
+        .filter(|(h, _, _, _)| {
             decisions
                 .get(&h.id)
                 .is_some_and(|d| d.projected_load.is_some())
         })
-        .min_by(|(a, x, _), (b, y, _)| reservation_cmp(*x, *y).then_with(|| a.id.cmp(&b.id)))
-        .map(|(h, _, _)| h);
-    if let Some(h) = best
+        .min_by(|(a, x, _, cached_a), (b, y, _, cached_b)| {
+            (!*cached_a)
+                .cmp(&!*cached_b)
+                .then_with(|| reservation_cmp(*x, *y))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .map(|(h, _, _, cached)| (h, cached));
+    if let Some((h, cached)) = best
         && let Some(candidate) = decisions.get_mut(&h.id)
     {
         candidate.reason = "selected".into();
+        if cached {
+            candidate.selection = Some("image_cached".into());
+        }
     }
-    Ok((best, decisions))
+    Ok((best.map(|(h, _)| h), decisions))
 }
 
 /// Read once per admission pass. Bound work under the write lock regardless
@@ -348,9 +380,13 @@ pub(super) fn choose<'a, 'b>(
 ) -> Option<&'a Host> {
     let mut options = Vec::new();
     for host in &config.hosts {
-        let Some(load) = decisions.get(&host.id).and_then(|d| d.projected_load) else {
+        let Some(candidate) = decisions.get(&host.id) else {
             continue;
         };
+        let Some(load) = candidate.projected_load else {
+            continue;
+        };
+        let cached = candidate.image_cached;
         let mut before = usage(active, host);
         let mut after = before;
         after.add(p);
@@ -370,18 +406,21 @@ pub(super) fn choose<'a, 'b>(
                 blocked += 1;
             }
         }
-        options.push((host, blocked, load));
+        options.push((host, blocked, load, cached));
     }
-    options.sort_by(|(a, x, l), (b, y, r)| {
+    options.sort_by(|(a, x, l, cached_a), (b, y, r, cached_b)| {
         x.cmp(y)
+            .then_with(|| (!*cached_a).cmp(&!*cached_b))
             .then_with(|| reservation_cmp(*l, *r))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let &(first, cost, load) = options.first()?;
+    let &(first, cost, load, cached_first) = options.first()?;
     let tied: Vec<_> = options
         .iter()
-        .take_while(|(_, n, l)| *n == cost && reservation_cmp(*l, load).is_eq())
-        .map(|(h, _, _)| *h)
+        .take_while(|(_, n, l, cached)| {
+            *n == cost && *cached == cached_first && reservation_cmp(*l, load).is_eq()
+        })
+        .map(|(h, _, _, _)| *h)
         .collect();
     // Incomplete comparisons fall back to deterministic host order.
     let mut chosen = first;
@@ -399,17 +438,20 @@ pub(super) fn choose<'a, 'b>(
             decisions.get_mut(&h.id)?.median_seconds = Some(t);
         }
     }
-    for (host, _, _) in &options {
+    for (host, _, _, cached) in &options {
         if let Some(d) = decisions.get_mut(&host.id) {
             if host.id == chosen.id {
                 d.reason = "selected".into();
                 if runtime {
                     d.selection = Some("shorter_runtime".into());
-                } else if options.iter().any(|(_, n, _)| *n > cost) {
+                } else if options.iter().any(|(_, n, _, _)| *n > cost) {
                     d.selection = Some("preserve_capacity".into());
+                } else if *cached {
+                    d.selection = Some("image_cached".into());
                 }
             } else {
                 d.reason = "eligible".into();
+                d.selection = None;
             }
         }
     }
@@ -460,6 +502,31 @@ pub(super) fn warm<'a>(
     Ok(None)
 }
 
+pub(super) fn warm_claim(profile: &Profile, host_id: &str) -> Placement {
+    profile
+        .hosts
+        .iter()
+        .map(|host| {
+            (
+                host.clone(),
+                Candidate {
+                    reason: if host == host_id {
+                        "warm_claim".into()
+                    } else {
+                        "not_evaluated".into()
+                    },
+                    precedence: None,
+                    selection: None,
+                    median_seconds: None,
+                    owner_leases: None,
+                    projected_load: None,
+                    image_cached: false,
+                },
+            )
+        })
+        .collect()
+}
+
 pub(super) fn owner_limit(profile: &Profile) -> Placement {
     profile
         .hosts
@@ -474,6 +541,7 @@ pub(super) fn owner_limit(profile: &Profile) -> Placement {
                     median_seconds: None,
                     owner_leases: None,
                     projected_load: None,
+                    image_cached: false,
                 },
             )
         })

@@ -170,6 +170,12 @@ enum Command {
         /// End remaining leases on this host once this many seconds have passed.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=86400))]
         deadline_secs: Option<u32>,
+        /// Wait until all unfinished leases assigned to this host have ended.
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait with --wait (default 300).
+        #[arg(long, requires = "wait", value_parser = clap::value_parser!(u32).range(1..=86400))]
+        wait_timeout_secs: Option<u32>,
     },
     /// Allow new admissions on a drained host and clear circuit and quarantine state.
     Resume { host: String },
@@ -1454,6 +1460,8 @@ async fn main() -> Result<()> {
         Command::Drain {
             host,
             deadline_secs,
+            wait,
+            wait_timeout_secs,
         } => {
             let config = load(&cli.config)?;
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
@@ -1466,6 +1474,46 @@ async fn main() -> Result<()> {
                 serde_json::json!({"host": host, "deadline_secs": deadline_secs}),
             );
             notify::wake(&state);
+            if wait {
+                let started = std::time::Instant::now();
+                let timeout = u64::from(wait_timeout_secs.unwrap_or(300));
+                loop {
+                    let active = store
+                        .all()?
+                        .into_iter()
+                        .filter(|lease| {
+                            !lease.terminal()
+                                && lease
+                                    .host
+                                    .as_ref()
+                                    .is_some_and(|assigned| assigned.id == host)
+                        })
+                        .count();
+                    if active == 0 {
+                        if cli.json || !display::stdout_is_tty() {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "host": host,
+                                    "active_leases": 0,
+                                    "waited_seconds": started.elapsed().as_secs(),
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "Host {host} is drained and has no active leases (waited {}s).",
+                                started.elapsed().as_secs()
+                            );
+                        }
+                        break;
+                    }
+                    ensure!(
+                        started.elapsed() < std::time::Duration::from_secs(timeout),
+                        "timed out waiting for {active} active lease(s) on {host}; the host remains drained"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
         }
         Command::Resume { host } => {
             let config = load(&cli.config)?;

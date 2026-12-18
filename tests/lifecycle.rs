@@ -314,6 +314,67 @@ async fn warm_pool_prewarms_ci_runner_and_registers_only_after_claim() {
 }
 
 #[tokio::test]
+async fn queued_ci_job_claims_standby_when_it_finishes_booting() {
+    let mut cfg = config();
+    cfg.profiles[0].warm_pool = 1;
+    let remote = Fake::default();
+    let mut c = Controller {
+        store: Store::memory().unwrap(),
+        backend: remote.clone(),
+    };
+    c.tick(&cfg, NOW).await.unwrap();
+    c.tick(&cfg, NOW + 1).await.unwrap();
+    let warm = c
+        .store
+        .all()
+        .unwrap()
+        .into_iter()
+        .find(|lease| lease.key.starts_with("warm:"))
+        .unwrap();
+    assert_eq!(warm.phase, "booted");
+    let queued = c
+        .store
+        .enqueue_with_config(&cfg, &cfg.profiles[0], "waiting-ci-job")
+        .unwrap();
+    assert_eq!(queued.phase, "queued");
+    assert_ne!(queued.id, warm.id);
+
+    c.tick(&cfg, NOW + 2).await.unwrap();
+    let claimed = c.store.lease(&queued.id).unwrap().unwrap();
+    assert_eq!(claimed.phase, "booted");
+    assert_eq!(claimed.name, warm.name);
+    assert_eq!(claimed.owner, warm.owner);
+    assert_eq!(
+        claimed.host.as_ref().map(|h| h.id.as_str()),
+        Some("linux-pilot")
+    );
+    assert!(claimed.claimed_at.is_some());
+    assert_eq!(claimed.placement["linux-pilot"].reason, "warm_claim");
+    let retired = c.store.lease(&warm.id).unwrap().unwrap();
+    assert!(retired.terminal());
+    assert_eq!(retired.outcome.as_deref(), Some("claimed"));
+    assert!(
+        !remote
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| matches!(call.as_str(), "jit" | "launch")),
+        "claiming a standby must happen before runner registration"
+    );
+
+    c.tick(&cfg, NOW + 3).await.unwrap();
+    let running = c.store.lease(&queued.id).unwrap().unwrap();
+    assert_eq!(running.phase, "running");
+    assert!(running.runner_id.is_some());
+    assert!(running.session_id.is_some());
+    let calls = remote.0.lock().unwrap().calls.clone();
+    assert_eq!(calls.iter().filter(|call| *call == "jit").count(), 1);
+    assert_eq!(calls.iter().filter(|call| *call == "launch").count(), 1);
+}
+
+#[tokio::test]
 async fn cancellation_of_queued_work_never_contacts_external_services() {
     let (cfg, mut c, remote) = setup();
     let id = c.store.all().unwrap()[0].id.clone();

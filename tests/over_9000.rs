@@ -83,6 +83,7 @@ fn two_host_config(profiles: Vec<Profile>) -> Config {
         api_clients: vec![],
         priority_classes: Default::default(),
         owner_limits: Default::default(),
+        auto_resume_quarantined_secs: None,
     }
 }
 
@@ -93,11 +94,15 @@ struct FakeBackend {
     create_error: Arc<Mutex<Option<FailureKind>>>,
     memory_refuse_host: Arc<Mutex<Option<String>>>,
     fail_destroy: Arc<Mutex<bool>>,
+    inventory_fails: Arc<Mutex<bool>>,
 }
 
 #[async_trait::async_trait]
 impl Backend for FakeBackend {
     async fn inventory(&self, host: &Host) -> anyhow::Result<Vec<Vm>> {
+        if *self.inventory_fails.lock().unwrap() {
+            anyhow::bail!("inventory unavailable");
+        }
         Ok(self
             .vms
             .lock()
@@ -6279,6 +6284,41 @@ fn five_host_failures_quarantine_a_host_until_cleared() {
     store.clear_host_circuit("h1").unwrap();
     store.admit(&cfg, 1200).unwrap();
     assert_eq!(store.lease(&lease.id).unwrap().unwrap().phase, "reserved");
+}
+
+#[tokio::test]
+async fn auto_resume_probes_quarantined_host_after_cooldown_and_preserves_drain() {
+    let p = sandbox_profile("agent-box", vec!["h1"], 0, 50);
+    let mut cfg = two_host_config(vec![p]);
+    cfg.auto_resume_quarantined_secs = Some(30);
+    let backend = FakeBackend::default();
+    *backend.inventory_fails.lock().unwrap() = true;
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: backend.clone(),
+    };
+    for n in 0..5 {
+        ctrl.store.record_host_failure("h1", 1000 + n).unwrap();
+    }
+    ctrl.store.drain("h1", true).unwrap();
+    ctrl.tick(&cfg, 1030).await.unwrap();
+    assert!(
+        ctrl.store.quarantined("h1").unwrap(),
+        "cooldown not elapsed yet"
+    );
+    ctrl.tick(&cfg, 1034).await.unwrap();
+    assert!(
+        ctrl.store.quarantined("h1").unwrap(),
+        "failed probe must keep quarantine"
+    );
+    *backend.inventory_fails.lock().unwrap() = false;
+    ctrl.tick(&cfg, 1035).await.unwrap();
+    assert!(!ctrl.store.quarantined("h1").unwrap());
+    assert!(!ctrl.store.host_circuit_open("h1", 1035).unwrap());
+    assert!(
+        ctrl.store.drained("h1").unwrap(),
+        "automatic recovery must not lift an operator drain"
+    );
 }
 
 #[tokio::test]
