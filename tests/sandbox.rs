@@ -60,7 +60,7 @@ struct Husker {
     /// The guest agent cannot do what a file call asks.
     guest_refuses: bool,
     /// The command never stops producing large output.
-    flood: bool,
+    flood_pages: Option<usize>,
     rejects_create: bool,
     preflight_exit: i32,
     /// How file reads break: "grows", "stalls" or "no_total".
@@ -201,7 +201,8 @@ async fn husker(
             if let Some(page) = &s.broken_output {
                 return Json(page.clone()).into_response();
             }
-            if s.flood {
+            if let Some(pages) = &mut s.flood_pages {
+                *pages += 1;
                 return Json(json!({
                     "session": {"id": EXEC_ID, "state": "running", "exit_code": null, "output_truncated": false},
                     "events": [{"sequence": after + 1, "stream": "stdout", "data": "A".repeat(1536 * 1024)}],
@@ -2043,16 +2044,16 @@ async fn a_release_the_ledger_cannot_record_is_refused_instead_of_reported_done(
 
 #[tokio::test]
 async fn a_client_that_stops_reading_gives_its_stream_slot_back() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut f = fixture().await;
     let id = f.ready(AGENTS, "agent-box", "stall").await;
     let stream = format!("/v1/sandboxes/{id}/exec/{EXEC_ID}/stream");
-    // The streams may follow the command for a few seconds only, yet long
-    // enough to open all of them while other tests load the machine.
     let mut lease = f.controller.store.lease(&id).unwrap().unwrap();
     lease.deadline = Some(chrono::Utc::now().timestamp() + 12);
     f.controller.store.save(&lease).unwrap();
-    f.husker.lock().unwrap().flood = true;
+    // Keep the first page small until every client has a stream permit.
+    // Otherwise an early probe can take the last permit and read until expiry.
+    f.husker.lock().unwrap().running_reads = u32::MAX;
 
     let mut stalled = Vec::new();
     for _ in 0..16 {
@@ -2067,16 +2068,21 @@ async fn a_client_that_stops_reading_gives_its_stream_slot_back() {
         socket.write_all(request.as_bytes()).await.unwrap();
         stalled.push(socket);
     }
-    // Every slot is taken by a client that never reads its response.
-    let mut answer = StatusCode::OK;
-    for _ in 0..50 {
-        answer = f.call(Some(AGENTS), Method::GET, &stream, None).await.0;
-        if answer == StatusCode::SERVICE_UNAVAILABLE {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Wait for each HTTP status, leaving all response bodies unread.
+    for socket in &mut stalled {
+        let mut status = [0; 12];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            socket.read_exact(&mut status),
+        )
+        .await
+        .expect("stalled stream did not open")
+        .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
     }
+    let mut answer = f.call(Some(AGENTS), Method::GET, &stream, None).await.0;
     assert_eq!(answer, StatusCode::SERVICE_UNAVAILABLE);
+    f.husker.lock().unwrap().flood_pages = Some(0);
     // The connections stay open, yet the slots come back: a request is then
     // refused for the expired sandbox instead of for the missing slot.
     for _ in 0..120 {
@@ -2087,6 +2093,7 @@ async fn a_client_that_stops_reading_gives_its_stream_slot_back() {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     assert_eq!(answer, StatusCode::CONFLICT);
+    assert!(f.husker.lock().unwrap().flood_pages.unwrap() >= stalled.len());
     drop(stalled);
 }
 
