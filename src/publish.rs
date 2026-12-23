@@ -94,7 +94,7 @@ pub fn render_publish_summary(summary: &ImagePublishSummary) -> String {
     )
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut context = DigestContext::new(&SHA256);
     context.update(bytes);
     context

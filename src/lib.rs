@@ -6,6 +6,7 @@ pub mod config;
 pub mod controller;
 pub mod demand;
 pub mod display;
+pub mod egress;
 mod gitea;
 pub mod health;
 pub mod insights;

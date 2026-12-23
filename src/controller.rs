@@ -286,6 +286,7 @@ impl<B: Backend> Controller<B> {
                     l.failure = Some(
                         match unprovisioned {
                             Some(Unprovisioned::ImageCheck) => "image_check_failed",
+                            Some(Unprovisioned::EgressCheck) => "egress_unverified",
                             Some(Unprovisioned::BootTimeout) => "boot_timed_out",
                             None => "provisioning_failed",
                         }
@@ -1251,6 +1252,11 @@ impl<B: Backend> Controller<B> {
         boot_timeout: Option<NonZeroU32>,
     ) -> Result<()> {
         let started = std::time::Instant::now();
+        // A running lease saved before egress observations existed has no
+        // client baseline. Revalidate it without extending its expiry.
+        if l.phase == "running" && l.profile.egress_https.is_some() && l.egress.is_none() {
+            l.phase = "booted".into();
+        }
         match l.phase.as_str() {
             "queued" => {}
             "reserved" => {
@@ -1351,6 +1357,27 @@ impl<B: Backend> Controller<B> {
                     return Ok(());
                 }
                 self.backend.preflight(l).await?;
+                if l.profile.egress_https.is_some() {
+                    let report = match self.backend.egress(l).await {
+                        Ok(report) => report,
+                        Err(err)
+                            if l.issue.as_deref() != Some("egress_observation_unavailable")
+                                && matches!(
+                                    err.downcast_ref::<RemoteFailure>(),
+                                    Some(RemoteFailure(
+                                        FailureKind::Ambiguous | FailureKind::NotSent
+                                    ))
+                                ) =>
+                        {
+                            // A transient read failure gets one more controller tick.
+                            l.issue = Some("egress_observation_unavailable".into());
+                            return Ok(());
+                        }
+                        Err(_) => return Err(Unprovisioned::EgressCheck.into()),
+                    };
+                    report.verify(l).map_err(|_| Unprovisioned::EgressCheck)?;
+                    l.egress = Some(report);
+                }
                 l.image_verified_at = Some(now + started.elapsed().as_secs() as i64);
                 if let Some(host) = &l.host {
                     let _ = self.store.clear_host_circuit(&host.id);
@@ -1359,13 +1386,15 @@ impl<B: Backend> Controller<B> {
                     // A sandbox has no command of its own. It is ready for its
                     // client as soon as the image passes preflight.
                     let ready = now + started.elapsed().as_secs() as i64;
-                    l.running_since = Some(ready);
+                    l.running_since.get_or_insert(ready);
                     // Unclaimed warm standby VMs are bounded by hard lifetime_secs
                     // and only start their renewal window once claimed by a client.
                     l.renew_by = if l.key.starts_with("warm:") && l.client.is_none() {
                         None
                     } else {
-                        l.profile.renew_secs.map(|window| ready + i64::from(window))
+                        l.renew_by.or_else(|| {
+                            l.profile.renew_secs.map(|window| ready + i64::from(window))
+                        })
                     };
                     l.phase = "running".into();
                     l.issue = None;

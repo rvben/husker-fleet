@@ -164,6 +164,13 @@ Use `--capability NAME` for tools declared by the image operator. The
 [matching rules](docs/sandbox-api.md#match-a-sandbox) also apply to the MCP
 tools `sandbox_capacity` and `sandbox_create`.
 
+Use `husker-fleet sandbox explain ID` to see the enforcement mechanism and
+filtered packet drops since readiness. The `https` profile label means
+TCP port 443 on pinned IPv4 addresses. For offline dependency downloads,
+operators can [grant individual packages](docs/sandbox-api.md#approved-packages)
+that clients copy with `husker-fleet sandbox fetch ID NAME /tmp/archive`.
+Fleet keeps registry credentials outside the guest.
+
 ## Migrate a Linux profile to a boot bundle
 
 Workers running Husker with the image-store contract (`capabilities.images == 1`)
@@ -292,7 +299,8 @@ profiles' `hosts` lists. Run `husker-fleet --config fleet.toml check` and
 
 Set `warm_pool = 3` and optionally `adaptive_warm_pool = true` on a profile
 to keep up to three pre-booted, preflight-verified standby guests. Sandboxes
-claim a ready guest through the API; direct and CI profiles claim one when a
+claim through the API. Filtered claims recheck the live rules before readiness.
+Direct and CI profiles claim a guest when a
 matching `submit`/`enqueue`/discovery request arrives, then start the command
 or mint the runner registration. A CI standby never registers early. Standby
 guests are not started as jobs until claimed, respect `priority` and host

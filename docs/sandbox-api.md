@@ -39,7 +39,7 @@ runner_user = "agent"
 image_marker = "agent-box-v1"
 # Networking is one of three modes, each needing a Firecracker host:
 #   neither key           no network
-#   egress_https          only these names on TCP 443
+#   egress_https          IPv4 pins for these names on TCP 443
 #   public_egress_deny    routed public IPv4, excluding these site WAN addresses
 egress_https = ["api.example.com"]
 
@@ -60,8 +60,8 @@ max_sandboxes = 4
 - With `warm_pool` (requires `lifetime_secs >= 300`, and available on sandbox,
   direct and CI profiles without being set on discovery templates), the
   controller keeps up to that many pre-booted, preflight-verified standby VMs
-  ready so incoming
-  `POST /v1/sandboxes` requests claim an already-ready guest immediately. A
+  ready. A filtered warm claim returns `starting` until the controller
+  verifies its pins and reads a new counter baseline. A
   claimed warm VM is guaranteed to have at least half of `lifetime_secs`
   (minimum 120 seconds) remaining; older warm VMs are rotated out and never
   handed to clients. Real demand preempts idle warm VMs when capacity is tight.
@@ -95,7 +95,9 @@ sudo deploy/prepare-sandbox-image.sh \
 It refuses an image without an init system, `runuser`, `env` or `chown`,
 never changes the source, and prints the digest of the result.
 `husker-fleet probe` fails when a host assigned to a sandbox profile lacks
-Husker's session cancel or file routes.
+Husker's session cancel or file routes. Hosts serving `egress_https` profiles
+also need the VM egress inspection route. Upgrade those Husker workers before
+Fleet, then check `filtered_egress_api` with `husker-fleet probe`.
 
 ## Run and publish the API
 
@@ -145,6 +147,66 @@ JSON. A client sees only its own sandboxes; another client's ID answers
 | `POST /v1/sandboxes/{id}/exec/{exec}/cancel` | Cancel the command. |
 | `POST /v1/sandboxes/{id}/files/write` `{"path", "data", "mode"?, "append"?}` | Write base64 `data`. The file is then owned by `runner_user`. |
 | `POST /v1/sandboxes/{id}/files/read` `{"path", "offset"?, "len"?}` | Read base64 `data`, with `size` and `total_size`. |
+| `GET /v1/sandboxes/{id}/egress` | Explain the ready sandbox's network and counted drops. |
+| `POST /v1/sandboxes/{id}/packages` `{"package","path"}` | Fetch a named archive into the ready guest. |
+
+### Inspect egress
+
+`sandbox capacity` includes the permitted package names, configured
+destinations and `enforcement`. The existing `network` labels remain available.
+
+| Network | Enforcement | Meaning |
+| --- | --- | --- |
+| offline | offline | No guest NIC. |
+| https | pinned_ipv4_tcp_443 | TCP 443 to IPv4 addresses resolved before boot, plus gateway ARP and configured DNS. The guest verifies TLS. |
+| public | public_ipv4_with_exclusions | Public IPv4 subject to the worker's exclusions. |
+
+For a ready sandbox, run `husker-fleet sandbox explain ID` or call
+`sandbox_explain` over MCP. Filtered guests report the pinned rules and
+`denied_packets` from `baseline_at` through `observed_at`. Each retransmission
+counts. Background processes share the guest, so a change cannot identify
+a command or a hostname. A changed counter generation or a missing baseline
+makes the count null. Offline and public profiles also return null. An
+unverifiable live filter returns 503. Recreating the VM refreshes its pins.
+
+### Approved packages
+
+An offline guest can receive dependencies without a network connection.
+Place a grant under its `[[profiles]]` entry. Each grant names one exact
+archive. Obtain its SHA-256 from the trusted release before enabling it.
+
+```toml
+[profiles.packages.wheel]
+url = "https://mirror.example.com/tool-1.0-py3-none-any.whl"
+sha256 = "<replace with 64 lowercase hex characters>"
+token_env = "FLEET_PACKAGE_READ"
+```
+
+```sh
+husker-fleet sandbox fetch "$id" wheel /tmp/tool-1.0-py3-none-any.whl
+```
+
+The equivalent MCP tool is `sandbox_fetch` with `id`, `package` and `path`.
+Choose a directory writable by the guest job account. The guest needs
+`sha256sum` and `mv` supporting `-T`. Fleet checks the download before
+transferring it, then the job account verifies the staged file and renames
+it over the destination. An interrupted transfer can leave a hidden
+`.fleet-*.part` file until the sandbox is destroyed.
+
+Grant only files that every client of the profile may read. Fleet issues
+one GET per request. Set the optional bearer token on the Fleet API host.
+Use a read-only token scoped to the mirror. URLs with credentials, queries
+or fragments are rejected. Only a tokenless mirror on the literal loopback
+address may use plain HTTP. Fleet ignores ambient proxies and refuses
+redirects. Limits are 64 packages per profile, 16 MiB per archive, four
+concurrent downloads per API process and 80 seconds for delivery.
+
+A package must match both the lease snapshot and the current client and
+profile grants. Adding or changing one requires a new lease. Removing one
+revokes future transfers. A missing grant returns `package_not_allowed`;
+upstream failures return `package_unavailable` and invalid bytes return
+`package_digest_mismatch`. Audit events record the name and guest path.
+Clients never supply upstream URLs, HTTP headers or credentials.
 
 ### Match a sandbox
 
@@ -290,6 +352,7 @@ A failed sandbox carries a `failure` code:
 | --- | --- |
 | `create_rejected` | The host refused to create the guest, for example a network mode it does not offer. |
 | `image_check_failed` | The guest booted, but its image lacks the marker, the user or a required program. |
+| `egress_unverified` | The worker could not confirm the requested live IPv4 and TCP policy for this VM. Check the worker version and firewall rules. |
 | `boot_timed_out` | The guest did not become ready in time. |
 | `image_digest_mismatch` | The pulled boot bundle did not match its pinned digest or file digests. |
 | `image_manifest_invalid` | The boot bundle manifest was missing, malformed or an unsupported schema. |
@@ -299,7 +362,7 @@ A failed sandbox carries a `failure` code:
 | `image_pull_timed_out` | Image pull or policy verification exceeded `image_pull_timeout_secs`. |
 | `provisioning_failed` | Anything else; the operator's `status` output has the lease. |
 
-The first three and `image_digest_mismatch`, `image_manifest_invalid`,
+The first four and `image_digest_mismatch`, `image_manifest_invalid`,
 `image_trust_denied` and `image_pull_failed` need an operator fix (profile,
 worker configuration, credentials or image state); retrying with a new key
 meets the same result until that changes. `image_unavailable` covers both

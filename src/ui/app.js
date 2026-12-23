@@ -458,6 +458,7 @@
     incompatible: "Verify the guest platform and worker backend.",
     unknown_host: "Check the profile's allowed workers.",
     image_check_failed: "Verify the guest image, marker and runner account.",
+    egress_unverified: "Run husker-fleet probe and check the worker’s live egress rules before retrying.",
     boot_timed_out: "Check guest boot logs and the worker timeout.",
     image_digest_mismatch: "Verify the published bundle and its pinned digest.",
     image_manifest_invalid: "Rebuild the bundle with a supported manifest schema.",

@@ -56,6 +56,14 @@ pub enum Action {
     Ls,
     /// Print one sandbox.
     Show { id: String },
+    /// Inspect the sandbox network and lease-scoped packet drops.
+    Explain { id: String },
+    /// Download a profile-approved package to an absolute guest path.
+    Fetch {
+        id: String,
+        package: String,
+        path: String,
+    },
     /// Say the sandbox is still in use, restarting its renewal window.
     Renew { id: String },
     /// Release the sandbox; its guest is destroyed.
@@ -632,6 +640,25 @@ impl Client {
 
     pub async fn list_sandboxes(&self) -> Result<Value, Failure> {
         self.call(Method::GET, "/v1/sandboxes", None).await
+    }
+
+    pub async fn explain(&self, id: &str) -> Result<Value, Failure> {
+        self.call(Method::GET, &format!("/v1/sandboxes/{id}/egress"), None)
+            .await
+    }
+
+    pub async fn fetch_package(
+        &self,
+        id: &str,
+        package: &str,
+        path: &str,
+    ) -> Result<Value, Failure> {
+        self.call(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/packages"),
+            Some(json!({"package":package,"path":path})),
+        )
+        .await
     }
 
     pub async fn show_sandbox(&self, id: &str) -> Result<Value, Failure> {
@@ -1712,6 +1739,10 @@ impl Client {
                 .await?
             }
             Action::Ls => (self.call(Method::GET, "/v1/sandboxes", None).await?, 0),
+            Action::Explain { id } => (self.explain(&id).await?, 0),
+            Action::Fetch { id, package, path } => {
+                (self.fetch_package(&id, &package, &path).await?, 0)
+            }
             Action::Show { id } => (
                 self.call(Method::GET, &format!("/v1/sandboxes/{id}"), None)
                     .await?,
@@ -2110,7 +2141,7 @@ pub fn schema() -> Value {
         {"name": "profile", "type": "string", "description": "Profile it was leased from"},
         {"name": "state", "type": "string", "description": "queued, starting, ready, ending or ended; commands and files need ready"},
         {"name": "outcome", "type": "string", "description": "Once ending: released, expired, preempted, drained, sandbox_vm_stopped, sandbox_vm_replaced or failed"},
-        {"name": "failure", "type": "string", "description": "With outcome failed: create_rejected, image_check_failed, boot_timed_out, image_digest_mismatch, image_manifest_invalid, image_trust_denied, image_pull_failed, image_unavailable, image_pull_timed_out or provisioning_failed"},
+        {"name": "failure", "type": "string", "description": "With outcome failed: create_rejected, image_check_failed, egress_unverified, boot_timed_out, image_digest_mismatch, image_manifest_invalid, image_trust_denied, image_pull_failed, image_unavailable, image_pull_timed_out or provisioning_failed"},
         {"name": "created_at", "type": "integer", "description": "Unix seconds"},
         {"name": "expires_at", "type": "integer", "description": "Unix seconds at which it ends unless renewed or released; known once placed on a host"},
         {"name": "conditions", "type": "array", "description": "Scheduled and Ready conditions with status (True/False), reason, message and last_transition_at"},
@@ -2153,11 +2184,13 @@ pub fn schema() -> Value {
             {"name":"capacity","mutating":false,"effects":"read_only","cardinality":"list","description":"Allowed sandbox profiles and ledger availability estimates.","args":[],"output_fields":[
                 {"name":"profile","type":"string"},{"name":"os","type":"string"},{"name":"architecture","type":"string"},
                 {"name":"cpus","type":"integer"},{"name":"memory_mib","type":"integer"},{"name":"capabilities","type":"array"},
-                {"name":"network","type":"string"},{"name":"lifetime_secs","type":"integer"},{"name":"renew_secs","type":"integer"},
+                {"name":"network","type":"string"},{"name":"enforcement","type":"string"},{"name":"destinations","type":"array"},{"name":"packages","type":"array"},{"name":"lifetime_secs","type":"integer"},{"name":"renew_secs","type":"integer"},
                 {"name":"availability","type":"string","description":"warm, fits or queued"}
             ]},
             {"name": "ls", "mutating": false, "effects": "read_only", "cardinality": "list", "description": "The client's queued and live sandboxes.", "args": [], "output_fields": sandbox},
             {"name": "show", "mutating": false, "effects": "read_only", "cardinality": "single", "description": "One sandbox, also after it ended.", "args": [id], "output_fields": sandbox},
+            {"name":"explain","mutating":false,"effects":"read_only","cardinality":"single","description":"Effective networking and packet drops since readiness; unavailable counts are null.","args":[id],"output_fields":[{"name":"enforcement","type":"string"},{"name":"denied_packets","type":"integer"},{"name":"observed_at","type":"string"},{"name":"baseline_at","type":"string"},{"name":"rules","type":"array"}]},
+            {"name":"fetch","mutating":true,"effects":"remote_write","cardinality":"single","description":"Copy an approved package into the guest.","args":[id,{"name":"package","type":"string","required":true},{"name":"path","type":"string","required":true}],"output_fields":[{"name":"package","type":"string"},{"name":"path","type":"string"},{"name":"bytes_written","type":"integer"},{"name":"sha256","type":"string"}]},
             {"name": "renew", "mutating": true, "effects": "remote_write", "cardinality": "single", "description": "Say the sandbox is still in use. A profile with a renewal window ends a sandbox that is not renewed within it; expires_at shows the deadline. Never extends the profile lifetime.", "args": [id], "output_fields": sandbox},
             {"name": "rm", "mutating": true, "effects": "remote_write", "cardinality": "single", "description": "Release the sandbox; its guest and everything in it is destroyed. Safe to repeat.", "args": [id], "output_fields": sandbox},
             {
@@ -2220,6 +2253,9 @@ pub fn schema() -> Value {
             {"kind": "quota_exceeded", "exit_code": 125, "retryable": true, "message": "The client reached its sandbox, CPU or memory quota", "hint": "rm one, or wait for one to end"},
             {"kind": "key_conflict", "exit_code": 125, "retryable": false, "message": "The key belongs to a sandbox of another profile"},
             {"kind": "not_found", "exit_code": 125, "retryable": false, "message": "No such sandbox of this client, command or file"},
+            {"kind":"package_not_allowed","exit_code":125,"retryable":false,"message":"No current grant for this package"},
+            {"kind":"package_digest_mismatch","exit_code":125,"retryable":false,"message":"Package content did not match the pinned digest"},
+            {"kind":"package_unavailable","exit_code":125,"retryable":true,"message":"The package source was unavailable or exceeded its limit"},
             {"kind": "sandbox_not_ready", "exit_code": 125, "retryable": true, "message": "The sandbox is not ready yet, or is ending", "hint": "show the sandbox; create --wait waits for ready"},
             {"kind": "invalid_request", "exit_code": 125, "retryable": false, "message": "The API rejected an argument, such as a relative path or a timeout beyond the profile lifetime"},
             {"kind": "conflict", "exit_code": 125, "retryable": false, "message": "The exec key was used for a different command"},

@@ -607,6 +607,9 @@ impl Store {
                         "offline"
                     };
                     row["network"] = json!(network);
+                    row["enforcement"] = json!(p.enforcement());
+                    row["destinations"] = json!(p.egress_https);
+                    row["packages"] = json!(p.packages.keys().collect::<Vec<_>>());
                 }
                 if client.is_none() {
                     row["placement"] = json!(decisions);

@@ -132,6 +132,10 @@ pub(crate) fn exec_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.hyphenated().to_string() == id)
 }
 
+const PUBLISH_PACKAGE: &str = r#"sum=$(sha256sum < "$1")
+test "${sum%% *}" = "$3"
+mv -fT -- "$1" "$2""#;
+
 /// Commands and files in a leased guest. A direct job and an API client's
 /// sandbox both run their commands through `guest_exec` and read the output
 /// through `guest_exec_page`.
@@ -343,6 +347,34 @@ impl HttpBackend {
         let body = json!({"path": path, "offset": offset, "len": len, "connect_timeout_secs": 5});
         self.sandbox_call(lease, Method::POST, "/files/read", Some(body))
             .await
+    }
+
+    /// Only publish a complete file. Run as the assigned user, with all
+    /// caller input in positional arguments so paths stay literal.
+    pub(crate) async fn publish_package(
+        &self,
+        lease: &Lease,
+        temp: &str,
+        dest: &str,
+        digest: &str,
+    ) -> Result<(), Refusal> {
+        #[derive(Deserialize)]
+        struct Output {
+            exit_code: i32,
+        }
+        let body = json!({
+            "command": "/usr/sbin/runuser",
+            "args": ["-u", lease.profile.runner_user, "--", "/bin/sh", "-eu", "-c",
+                     PUBLISH_PACKAGE, "fetch", temp, dest, digest],
+            "connect_timeout_secs": 5, "timeout_secs": 15
+        });
+        let result: Output = self
+            .sandbox_call(lease, Method::POST, "/exec", Some(body))
+            .await?;
+        if result.exit_code != 0 {
+            return Err(Refusal::Guest);
+        }
+        Ok(())
     }
 
     /// Write a file and hand it to the profile's unprivileged user, because

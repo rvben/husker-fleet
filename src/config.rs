@@ -200,8 +200,11 @@ pub struct Profile {
     /// so a client that is gone does not hold a guest for the whole lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renew_secs: Option<u32>,
-    /// Sandbox HTTPS destinations. A sandbox with neither this nor
-    /// `public_egress_deny` has no network.
+    /// Immutable downloads a client may request through Fleet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub packages: BTreeMap<String, Package>,
+    /// DNS names pinned to IPv4 addresses for TCP 443. With both network
+    /// options omitted, a sandbox has no network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_https: Option<Vec<String>>,
     #[serde(default)]
@@ -309,6 +312,39 @@ pub struct Gitea {
     /// Enables filtered networking when present, even with no extra destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_https: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub url: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+}
+
+impl Package {
+    fn valid(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.url) else {
+            return false;
+        };
+        let local = url.scheme() == "http"
+            && self.token_env.is_none()
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+        (url.scheme() == "https" || local)
+            && url.host_str().is_some()
+            && self.url.len() <= 2048
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && self.sha256.len() == 64
+            && self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && self.token_env.as_deref().is_none_or(environment_key)
+    }
 }
 
 fn egress_dns_name(name: &str) -> bool {
@@ -505,6 +541,7 @@ impl Profile {
             && self.runner_user == other.runner_user
             && self.image_marker == other.image_marker
             && self.capabilities == other.capabilities
+            && self.packages == other.packages
             && self.egress_https == other.egress_https
             && self.public_egress_deny == other.public_egress_deny
             && self.cache_volume == other.cache_volume
@@ -928,6 +965,15 @@ impl Config {
                     "renew_secs requires a sandbox profile and 30 seconds to the profile lifetime"
                 );
             }
+            ensure!(
+                p.packages.is_empty()
+                    || (p.sandbox
+                        && p.packages.len() <= 64
+                        && p.packages
+                            .iter()
+                            .all(|(name, package)| identifier(name) && package.valid())),
+                "packages require a sandbox and up to 64 named, digest-pinned HTTPS downloads"
+            );
             if let Some(destinations) = &p.egress_https {
                 ensure!(
                     p.sandbox

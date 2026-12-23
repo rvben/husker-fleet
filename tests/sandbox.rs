@@ -50,6 +50,12 @@ struct Husker {
     /// The host stops answering output reads from this cursor on.
     output_lost_after: Option<u64>,
     without_egress_confirmation: bool,
+    denied_packets: u64,
+    counter_reset: bool,
+    wrong_pin: bool,
+    unavailable_once: bool,
+    wrong_port: bool,
+    refuse_append: bool,
     reads: Vec<Value>,
     /// The guest agent cannot do what a file call asks.
     guest_refuses: bool,
@@ -87,6 +93,9 @@ async fn husker(
         });
         if !s.without_sandbox_routes {
             paths["/v1/vms/{name}/sessions/{id}/cancel"] = json!({"post": {}});
+            if !s.without_egress_confirmation {
+                paths["/v1/vms/{name}/egress"] = json!({"get":{}});
+            }
             paths["/v1/vms/{name}/files/read"] = json!({"post": {}});
             paths["/v1/vms/{name}/files/write"] = json!({"post": {}});
         }
@@ -125,9 +134,27 @@ async fn husker(
             s.vms.remove(name);
             StatusCode::NO_CONTENT.into_response()
         }
+        ("GET", "egress") if s.unavailable_once => {
+            s.unavailable_once=false;
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        ("GET", "egress") if !s.without_egress_confirmation => Json(json!({
+            "vm_id":vm["id"], "enforcement":"pinned_ipv4",
+            "generation":if s.counter_reset {"2"} else {"1"},
+            "denied_packets":s.denied_packets, "observed_at":chrono::Utc::now(),
+            "rules":[{"host":"api.example.com","destination":if s.wrong_pin {"203.0.113.9"} else {"203.0.113.8"},
+                "protocol":"tcp","port":if s.wrong_port {8443} else {443},"resolved_at":"2026-01-01T00:00:00Z"}]
+        })).into_response(),
         ("GET", "ready") => Json(json!({"ready": true})).into_response(),
         ("POST", "exec") => {
-            if body["command"] == "/bin/chown" {
+            if body["command"]=="/usr/sbin/runuser" {
+                assert_eq!(body["args"][1],"runner");
+                let temp=body["args"][8].as_str().unwrap();
+                let dest=body["args"][9].as_str().unwrap();
+                assert!(temp.contains(".fleet-"));
+                let bytes=s.files.remove(temp).unwrap();
+                s.files.insert(dest.to_owned(),bytes);
+            } else if body["command"] == "/bin/chown" {
                 s.chowns.push(body["args"].clone());
             } else {
                 assert_eq!(body["command"], "/bin/sh");
@@ -230,6 +257,9 @@ async fn husker(
             let path = body["path"].as_str().unwrap().to_owned();
             let data = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
             let append = body["append"].as_bool().unwrap();
+            if append && s.refuse_append {
+                return StatusCode::CONFLICT.into_response();
+            }
             s.writes.push((append, body["mode"].clone(), data.len()));
             let file = s.files.entry(path).or_default();
             if !append {
@@ -1018,7 +1048,10 @@ fn the_schema_describes_exactly_the_commands_and_arguments_that_exist() {
         .iter()
         .map(|error| error["kind"].as_str().unwrap())
         .collect();
-    let source = include_str!("../src/api.rs");
+    let source = concat!(
+        include_str!("../src/api.rs"),
+        include_str!("../src/api/packages.rs")
+    );
     for code in source
         .split("Failure(")
         .skip(1)
@@ -1636,6 +1669,11 @@ async fn probe_requires_the_host_routes_a_sandbox_profile_uses() {
     let report = f.controller.backend.probe(&cfg).await.unwrap();
     assert_eq!(report.hosts[0].sandbox_api, Some(true));
     assert!(report.passed());
+    assert_eq!(report.hosts[0].filtered_egress_api, Some(true));
+    f.husker.lock().unwrap().without_egress_confirmation = true;
+    assert!(!f.controller.backend.probe(&cfg).await.unwrap().passed());
+    cfg.profiles[1].egress_https = None;
+    assert!(f.controller.backend.probe(&cfg).await.unwrap().passed());
     f.husker.lock().unwrap().without_sandbox_routes = true;
     let report = f.controller.backend.probe(&cfg).await.unwrap();
     assert_eq!(report.hosts[0].sandbox_api, Some(false));
@@ -2716,4 +2754,235 @@ fn capability_declarations_are_unique_bounded_and_sandbox_only() {
     let mut drifted = cfg.profiles[1].clone();
     drifted.capabilities.clear();
     assert!(!cfg.profiles[1].guest_spec_matches(&drifted));
+}
+
+#[tokio::test]
+async fn legacy_filtered_leases_recover_after_a_verified_observation() {
+    let mut f = fixture().await;
+    f.husker.lock().unwrap().unavailable_once = true;
+    let id = f.ready(AGENTS, "agent-box-online", "upgrade").await;
+    let mut lease = f.controller.store.lease(&id).unwrap().unwrap();
+    let deadline = lease.deadline;
+    lease.egress = None;
+    rewrite(&f.state, &lease);
+    let now = chrono::Utc::now().timestamp();
+    assert!(!f.controller.store.lease(&id).unwrap().unwrap().usable(now));
+    f.tick(now).await;
+    let lease = f.controller.store.lease(&id).unwrap().unwrap();
+    assert!(lease.usable(now));
+    assert_eq!(lease.deadline, deadline);
+}
+
+#[tokio::test]
+async fn filtered_readiness_requires_worker_confirmation() {
+    for unavailable in [true, false] {
+        let mut f = fixture().await;
+        {
+            let mut worker = f.husker.lock().unwrap();
+            worker.without_egress_confirmation = unavailable;
+            worker.wrong_port = !unavailable;
+        }
+        let (_, created) = f.create(AGENTS, "agent-box-online", "check").await;
+        for _ in 0..6 {
+            f.tick(chrono::Utc::now().timestamp()).await;
+        }
+        let lease = f
+            .controller
+            .store
+            .lease(created["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.failure.as_deref(), Some("egress_unverified"));
+        assert!(!lease.usable(chrono::Utc::now().timestamp()));
+    }
+}
+
+#[tokio::test]
+async fn filtered_warm_claim_rechecks_pins_and_counts_only_client_packets() {
+    for changed in [false, true] {
+        let mut f = fixture().await;
+        f.cfg.profiles[2].warm_pool = 1;
+        std::fs::write(&f.config, toml::to_string(&f.cfg).unwrap()).unwrap();
+        for _ in 0..7 {
+            f.tick(chrono::Utc::now().timestamp()).await;
+        }
+        {
+            let mut worker = f.husker.lock().unwrap();
+            worker.denied_packets = 20;
+            worker.wrong_pin = changed;
+        }
+        let (status, created) = f.create(AGENTS, "agent-box-online", "warm").await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["state"], "starting", "{created}");
+        let id = created["id"].as_str().unwrap();
+        let client = client::Client::new(&f.api, AGENTS.into()).unwrap();
+        assert!(client.explain(id).await.is_err());
+        f.tick(chrono::Utc::now().timestamp()).await;
+        if changed {
+            assert_eq!(
+                client.show_sandbox(id).await.unwrap()["failure"],
+                "egress_unverified"
+            );
+            continue;
+        }
+        assert_eq!(client.explain(id).await.unwrap()["denied_packets"], 0);
+        f.husker.lock().unwrap().denied_packets = 29;
+        let (status, out, _) = sandbox(&f.api, AGENTS, &["explain", id]).await;
+        assert_eq!(status, 0);
+        let report: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(report["denied_packets"], 9);
+        assert_eq!(report["enforcement"], "pinned_ipv4_tcp_443");
+        assert_eq!(report["rules"][0]["host"], "api.example.com");
+        let denied = client::Client::new(&f.api, OTHER.into()).unwrap();
+        assert_eq!(denied.explain(id).await.unwrap_err().status, Some(404));
+        f.husker.lock().unwrap().counter_reset = true;
+        assert!(client.explain(id).await.unwrap()["denied_packets"].is_null());
+        f.husker.lock().unwrap().without_egress_confirmation = true;
+        assert!(client.explain(id).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn offline_package_fetch_checks_authorization_digest_and_revocation() {
+    let mut f = fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/package",
+            axum::routing::get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                "hello"
+            }),
+        )
+        .route(
+            "/large",
+            axum::routing::get(|| async { vec![b'z'; 1024 * 1024 + 1] }),
+        )
+        .route(
+            "/redirect",
+            axum::routing::get(|| async { axum::response::Redirect::temporary("/package") }),
+        );
+    f.tasks.push(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    let package = husker_fleet::config::Package {
+        url: format!("{mirror}/package"),
+        sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
+        token_env: None,
+    };
+    let grant = &mut f.cfg.profiles[1].packages;
+    grant.insert("sample".into(), package.clone());
+    grant.insert(
+        "large".into(),
+        husker_fleet::config::Package {
+            url: format!("{mirror}/large"),
+            sha256: "30e6be021fa7a25926b73623f17fa762cd9a30531b90a917a742b1a22e0d6777".into(),
+            token_env: None,
+        },
+    );
+    grant.insert(
+        "bad".into(),
+        husker_fleet::config::Package {
+            sha256: "0".repeat(64),
+            ..package.clone()
+        },
+    );
+    grant.insert(
+        "redirect".into(),
+        husker_fleet::config::Package {
+            url: format!("{mirror}/redirect"),
+            ..package
+        },
+    );
+    std::fs::write(&f.config, toml::to_string(&f.cfg).unwrap()).unwrap();
+    let id = f.ready(AGENTS, "agent-box", "package").await;
+    let client = client::Client::new(&f.api, AGENTS.into()).unwrap();
+    let capacity = client.capacity().await.unwrap();
+    assert!(!capacity.to_string().contains(&mirror));
+    assert!(capacity.to_string().contains("sample"));
+    assert_eq!(client.explain(&id).await.unwrap()["enforcement"], "offline");
+    let path = "/tmp/archive.whl";
+    for (name, code) in [
+        ("unknown", "package_not_allowed"),
+        ("bad", "package_digest_mismatch"),
+        ("redirect", "package_unavailable"),
+    ] {
+        assert_eq!(
+            client
+                .fetch_package(&id, name, path)
+                .await
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
+    assert!(f.husker.lock().unwrap().writes.is_empty());
+    let (rc, output, err) = sandbox(&f.api, AGENTS, &["fetch", &id, "sample", path]).await;
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap()["bytes_written"],
+        5
+    );
+    assert_eq!(f.husker.lock().unwrap().files[path], b"hello");
+    f.husker.lock().unwrap().refuse_append = true;
+    assert!(client.fetch_package(&id, "large", path).await.is_err());
+    assert_eq!(f.husker.lock().unwrap().files[path], b"hello");
+    f.husker.lock().unwrap().refuse_append = false;
+    client.fetch_package(&id, "large", path).await.unwrap();
+    assert_eq!(
+        f.husker.lock().unwrap().files[path],
+        vec![b'z'; 1024 * 1024 + 1]
+    );
+    assert_eq!(f.husker.lock().unwrap().creates[0]["network"], "none");
+    for (name, args) in [
+        ("sandbox_explain", json!({"id":id})),
+        (
+            "sandbox_fetch",
+            json!({"id":id,"package":"sample","path":path}),
+        ),
+    ] {
+        let result=husker_fleet::mcp::handle_request(&client,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).await.unwrap();
+        assert_eq!(result["result"]["isError"], false, "{result}");
+    }
+    let audit = serde_json::to_string(&*f.audit.lock().unwrap()).unwrap();
+    assert!(!audit.contains(&mirror));
+    assert!(audit.contains("package_fetch"));
+    f.cfg.profiles[1].packages.clear();
+    std::fs::write(&f.config, toml::to_string(&f.cfg).unwrap()).unwrap();
+    assert_eq!(
+        client
+            .fetch_package(&id, "sample", path)
+            .await
+            .unwrap_err()
+            .code,
+        "package_not_allowed"
+    );
+}
+
+#[test]
+fn packages_require_named_sandbox_grants_and_protected_credentials() {
+    let mut cfg = inventory("http://127.0.0.1:17777");
+    let mut spec = husker_fleet::config::Package {
+        url: "https://mirror.example.test/archive".into(),
+        sha256: "a".repeat(64),
+        token_env: Some("PACKAGE_TOKEN".into()),
+    };
+    cfg.profiles[1]
+        .packages
+        .insert("archive".into(), spec.clone());
+    cfg.validate().unwrap();
+    for invalid in [
+        "http://127.0.0.1/archive",
+        "http://mirror.example.test/archive",
+        "https://user@mirror.example.test/archive",
+        "https://mirror.example.test/archive?key=value",
+        "file:///archive",
+    ] {
+        spec.url = invalid.into();
+        cfg.profiles[1]
+            .packages
+            .insert("archive".into(), spec.clone());
+        assert!(cfg.validate().is_err(), "{invalid}");
+    }
 }

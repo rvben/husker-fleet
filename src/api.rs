@@ -1,6 +1,7 @@
 //! The Husker Fleet API: clients lease sandboxes, run commands in them and move files,
 //! without holding a host credential or learning which host serves them.
 
+mod packages;
 use crate::{
     config::{ApiClient, Config, identifier},
     notify,
@@ -52,6 +53,7 @@ struct Service {
     state: PathBuf,
     config: PathBuf,
     backend: HttpBackend,
+    downloads: tokio::sync::Semaphore,
     /// Blinds token comparison so its timing does not depend on the tokens.
     blind: hmac::Key,
     /// Open output streams, which outlive the request that started them.
@@ -979,6 +981,27 @@ struct Write {
     append: bool,
 }
 
+async fn explain(
+    State(service): State<Arc<Service>>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    use crate::ports::Backend;
+    let lease = ledger(service.clone(), headers, move |_, client, store| {
+        ready(store, client, &id)
+    })
+    .await?;
+    if lease.profile.egress_https.is_none() {
+        return Ok(Json(json!({"enforcement":lease.profile.enforcement(),"denied_packets":null,"observed_at":null,"baseline_at":null,"rules":null})).into_response());
+    }
+    let report = service
+        .backend
+        .egress(&lease)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    Ok(Json(report.explain(&lease).map_err(|_| UNAVAILABLE)?).into_response())
+}
+
 async fn file_write(
     State(service): State<Arc<Service>>,
     UrlPath(id): UrlPath<String>,
@@ -1061,6 +1084,8 @@ pub fn router_with_shutdown(
         .route("/v1/sandboxes", post(create).get(list))
         .route("/v1/sandboxes/{id}", get(show).delete(release))
         .route("/v1/sandboxes/{id}/events", get(events))
+        .route("/v1/sandboxes/{id}/egress", get(explain))
+        .route("/v1/sandboxes/{id}/packages", post(packages::install))
         .route("/v1/watch", get(watch_sandboxes))
         .route("/v1/sandboxes/{id}/renew", post(renew))
         .route("/v1/sandboxes/{id}/exec", post(exec))
@@ -1080,6 +1105,7 @@ pub fn router_with_shutdown(
             config,
             backend,
             blind,
+            downloads: tokio::sync::Semaphore::new(4),
             streams: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS)),
             event_clients: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             shutdown_rx,

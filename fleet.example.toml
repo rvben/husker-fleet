@@ -97,7 +97,13 @@ image_marker = "fleet-linux-v1"
 # tolerations = [{ key = "dedicated", value = "pilot" }]  # Tolerate host taints (omit value for any)
 # runner_user = "agent"
 # image_marker = "fleet-sandbox-v1"
-# egress_https = ["api.example.com"]
+# egress_https = ["api.example.com"]  # Pinned IPv4 addresses on TCP 443
+#
+# Optional even for offline guests. Replace the digest with the archive's SHA-256.
+# [profiles.packages.wheel]
+# url = "https://mirror.example.com/tool-1.0-py3-none-any.whl"
+# sha256 = "<64 lowercase hex characters>"
+# token_env = "FLEET_PACKAGE_READ"  # Optional, set on the API host only
 #
 # [[api_clients]]
 # id = "agents"

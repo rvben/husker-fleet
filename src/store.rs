@@ -60,6 +60,8 @@ pub struct Lease {
     pub phase: String,
     pub deadline: Option<i64>,
     pub vm_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<crate::egress::Observation>,
     pub runner_id: Option<u64>,
     pub session_id: Option<String>,
     pub create_uncertain: bool,
@@ -177,7 +179,10 @@ impl Lease {
 
     /// A sandbox that takes commands now: running, not released, not expired.
     pub fn usable(&self, now: i64) -> bool {
-        self.phase == "running" && !self.cancelled && self.ends_at().is_some_and(|end| now < end)
+        self.phase == "running"
+            && !self.cancelled
+            && self.ends_at().is_some_and(|end| now < end)
+            && (self.profile.egress_https.is_none() || self.egress.is_some())
     }
 
     /// Where a sandbox is in its life, as its client and the operator see it.
@@ -691,6 +696,13 @@ impl Store {
             && let Some(mut lease) = placement::warm(&tx, &active, profile, now)?.cloned()
         {
             lease.requirements = requirements;
+            // Keep the standby pins for comparison. The booted step verifies
+            // the live rules again and captures a fresh client baseline.
+            if profile.egress_https.is_some() {
+                lease.phase = "booted".into();
+                lease.phase_changed_at = Some(now);
+                lease.running_since = None;
+            }
             // Preserve original `enqueued_at` and `running_since` so boot
             // telemetry stays accurate; record client acquisition in `claimed_at`,
             // and adopt any updated non-guest profile metadata (`renew_secs`, `priority`).
@@ -977,6 +989,7 @@ impl Store {
             image_polling: false,
             image_retry_requested: false,
             image_pull_seconds: None,
+            egress: None,
         };
         tx.execute(
             "INSERT INTO leases(id,request_key,payload) VALUES (?1,?2,?3)",

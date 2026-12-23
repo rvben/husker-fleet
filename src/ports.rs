@@ -56,11 +56,13 @@ pub enum Unprovisioned {
     ImageCheck,
     /// The guest did not become reachable within its boot budget.
     BootTimeout,
+    EgressCheck,
 }
 impl std::fmt::Display for Unprovisioned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::ImageCheck => "guest image failed preflight",
+            Self::EgressCheck => "filtered egress verification failed",
             Self::BootTimeout => "guest boot readiness timed out",
         })
     }
@@ -180,6 +182,9 @@ pub trait Backend: Sync {
     async fn vm(&self, lease: &Lease) -> Result<Option<Vm>>;
     async fn ready(&self, _lease: &Lease) -> Result<bool> {
         Ok(true)
+    }
+    async fn egress(&self, _lease: &Lease) -> Result<crate::egress::Observation> {
+        anyhow::bail!("worker cannot verify filtered egress")
     }
     async fn preflight(&self, lease: &Lease) -> Result<()>;
     async fn jit(&self, lease: &Lease) -> Result<Jit>;
@@ -362,6 +367,8 @@ pub struct HostProbe {
     pub job_session_api: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_api: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filtered_egress_api: Option<bool>,
     /// Worker image store contract availability for hosts serving image profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_api: Option<bool>,
@@ -392,6 +399,7 @@ impl ProbeReport {
                 && h.readiness_api
                 && h.job_session_api != Some(false)
                 && h.sandbox_api != Some(false)
+                && h.filtered_egress_api != Some(false)
                 && h.image_api != Some(false)
                 && h.image_policy_missing.as_ref().is_none_or(Vec::is_empty)
         }) && self.profiles.iter().all(|p| {
@@ -693,6 +701,11 @@ impl HttpBackend {
             image_api,
             image_policies,
             image_policy_missing,
+            filtered_egress_api: sandboxes.then(|| {
+                schema
+                    .as_ref()
+                    .is_some_and(|s| s.pointer("/paths/~1v1~1vms~1{name}~1egress/get").is_some())
+            }),
             sandbox_api: sandboxes.then(|| {
                 schema.as_ref().is_some_and(|s| {
                     [
@@ -739,8 +752,8 @@ impl HttpBackend {
                 profiles().filter_map(|p| p.image_trust.clone()).collect();
             required_policies.sort();
             required_policies.dedup();
-            report.hosts.push(
-                self.probe_host(
+            let mut probe = self
+                .probe_host(
                     host,
                     health.as_ref(),
                     profiles().any(|p| p.standalone()),
@@ -748,8 +761,11 @@ impl HttpBackend {
                     images,
                     &required_policies,
                 )
-                .await,
-            );
+                .await;
+            if !profiles().any(|p| p.egress_https.is_some()) {
+                probe.filtered_egress_api = None;
+            }
+            report.hosts.push(probe);
         }
         for profile in config.profiles.iter().filter(|p| !p.standalone()) {
             if profile.gitea.is_some() {
@@ -1442,6 +1458,12 @@ impl Backend for HttpBackend {
         Ok(vm)
     }
 
+    async fn egress(&self, lease: &Lease) -> Result<crate::egress::Observation> {
+        self.husker(lease, Method::GET, "/egress", None, false)
+            .await?
+            .context("missing filtered egress observation")
+    }
+
     async fn preflight(&self, l: &Lease) -> Result<()> {
         #[derive(Deserialize)]
         struct Output {
@@ -1455,7 +1477,12 @@ impl Backend for HttpBackend {
             _ => anyhow::bail!("unsupported guest platform"),
         };
         let preflight = if l.profile.standalone() {
-            format!("{PREFLIGHT}\ntest -x /usr/sbin/runuser\ntest -x /usr/bin/env")
+            let mut script =
+                format!("{PREFLIGHT}\ntest -x /usr/sbin/runuser\ntest -x /usr/bin/env");
+            if !l.profile.packages.is_empty() {
+                script.push_str("\ncommand -v sha256sum >/dev/null\ncommand -v mv >/dev/null");
+            }
+            script
         } else if l.profile.gitea.is_some() {
             format!("{PREFLIGHT}\n{}", crate::gitea::PREFLIGHT)
         } else {

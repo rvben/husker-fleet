@@ -56,6 +56,16 @@ pub fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name":"sandbox_explain",
+            "description":"Inspect network enforcement and denied packet counts since sandbox readiness.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}
+        },
+        {
+            "name":"sandbox_fetch",
+            "description":"Copy one package listed by sandbox_capacity to an absolute guest path, replacing an existing file.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"package":{"type":"string"},"path":{"type":"string"}},"required":["id","package","path"]}
+        },
+        {
             "name": "sandbox_show",
             "description": "Inspect one sandbox's state, expiry, and outcome.",
             "inputSchema": {
@@ -510,6 +520,26 @@ async fn dispatch_tool(client: &Client, name: &str, args: &Value) -> (Value, boo
             Ok(v) => (v, false),
             Err(f) => map_err(f),
         },
+        "sandbox_explain" | "sandbox_fetch" => {
+            let Some(id) = valid_uuid(args, "id") else {
+                return fail("invalid_id");
+            };
+            let result = if name == "sandbox_explain" {
+                client.explain(id).await
+            } else {
+                let (Some(package), Some(path)) = (
+                    args.get("package").and_then(Value::as_str),
+                    args.get("path").and_then(Value::as_str),
+                ) else {
+                    return fail("invalid_request");
+                };
+                client.fetch_package(id, package, path).await
+            };
+            match result {
+                Ok(v) => (v, false),
+                Err(f) => map_err(f),
+            }
+        }
         "sandbox_show" => {
             let Some(id) = valid_uuid(args, "id") else {
                 return fail("invalid_id");
