@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.3](https://github.com/rvben/husker-fleet/compare/v0.1.2...v0.1.3) - 2026-12-23
+
+### Added
+
+- **sandbox**: clone approved Git bundles into offline guests ([5235a14](https://github.com/rvben/husker-fleet/commit/5235a14564de19d3aa11873adf1f3dbe74fab279))
+- **sandbox**: verify egress on handoff and broker pinned package downloads ([e922e27](https://github.com/rvben/husker-fleet/commit/e922e27013cd5f4debac2afc46dec36902c95823))
+- improve warm claims, placement locality and maintenance ([d8a8f9f](https://github.com/rvben/husker-fleet/commit/d8a8f9fb9999235f6484ed7eba7922cd34b145f6))
+- publish signed boot bundles and support cache volumes ([f9067f1](https://github.com/rvben/husker-fleet/commit/f9067f115fb312f24954704c41c02a16f880a23f))
+- add CI warm pools and per-owner concurrency limits ([2ac550b](https://github.com/rvben/husker-fleet/commit/2ac550b74c07d4748e5b8464294dadd82adf2321))
+- add digest-pinned worker image contract and bundle builder ([7804a9a](https://github.com/rvben/husker-fleet/commit/7804a9ad063eef00a5d88e846f1ec68a71f4d4a2))
+- surface conditions, audit and host state in UI and TUI ([d9f3034](https://github.com/rvben/husker-fleet/commit/d9f3034b07d8277160788e62796383d7ea5e67d4))
+- add placement controls, sandbox preemption, quotas and audit tooling ([a3fdf0b](https://github.com/rvben/husker-fleet/commit/a3fdf0b8834d35b0965e9afcf1fe674024f5883a))
+- discover several runner profiles per guest platform ([41e242a](https://github.com/rvben/husker-fleet/commit/41e242a45dd50edf2eb26fdd1b2e797fa9d298c9))
+
+### Fixed
+
+- **sandbox**: finish package writes before transferring file ownership ([9a910e4](https://github.com/rvben/husker-fleet/commit/9a910e4c134219845cefe8453b712d55126c126f))
+
 ## [0.1.2](https://github.com/rvben/husker-fleet/compare/v0.1.1...v0.1.2) - 2026-12-12
 
 ### Added
