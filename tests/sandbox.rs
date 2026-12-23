@@ -153,7 +153,13 @@ async fn husker(
                 let dest=body["args"][9].as_str().unwrap();
                 assert!(temp.contains(".fleet-"));
                 let bytes=s.files.remove(temp).unwrap();
-                s.files.insert(dest.to_owned(),bytes);
+                if body["args"][7] == "clone" {
+                    assert!(body["args"][6].as_str().unwrap().contains("git clone"));
+                    s.files.insert(format!("{dest}/.git/HEAD"),bytes);
+                } else {
+                    assert_eq!(body["args"][7], "fetch");
+                    s.files.insert(dest.to_owned(),bytes);
+                }
             } else if body["command"] == "/bin/chown" {
                 s.chowns.push(body["args"].clone());
             } else {
@@ -2925,6 +2931,20 @@ async fn offline_package_fetch_checks_authorization_digest_and_revocation() {
         5
     );
     assert_eq!(f.husker.lock().unwrap().files[path], b"hello");
+    let repo = "/tmp/project";
+    let (rc, output, err) = sandbox(&f.api, AGENTS, &["clone", &id, "sample", repo]).await;
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap()["path"],
+        repo
+    );
+    assert!(
+        f.husker
+            .lock()
+            .unwrap()
+            .files
+            .contains_key("/tmp/project/.git/HEAD")
+    );
     f.husker.lock().unwrap().refuse_append = true;
     assert!(client.fetch_package(&id, "large", path).await.is_err());
     assert_eq!(f.husker.lock().unwrap().files[path], b"hello");
@@ -2938,6 +2958,10 @@ async fn offline_package_fetch_checks_authorization_digest_and_revocation() {
     for (name, args) in [
         ("sandbox_explain", json!({"id":id})),
         (
+            "sandbox_clone",
+            json!({"id":id,"package":"sample","path":"/tmp/second"}),
+        ),
+        (
             "sandbox_fetch",
             json!({"id":id,"package":"sample","path":path}),
         ),
@@ -2948,6 +2972,7 @@ async fn offline_package_fetch_checks_authorization_digest_and_revocation() {
     let audit = serde_json::to_string(&*f.audit.lock().unwrap()).unwrap();
     assert!(!audit.contains(&mirror));
     assert!(audit.contains("package_fetch"));
+    assert!(audit.contains("repository_clone"));
     f.cfg.profiles[1].packages.clear();
     std::fs::write(&f.config, toml::to_string(&f.cfg).unwrap()).unwrap();
     assert_eq!(

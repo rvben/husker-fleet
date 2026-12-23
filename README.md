@@ -169,7 +169,9 @@ filtered packet drops since readiness. The `https` profile label means
 TCP port 443 on pinned IPv4 addresses. For offline dependency downloads,
 operators can [grant individual packages](docs/sandbox-api.md#approved-packages)
 that clients copy with `husker-fleet sandbox fetch ID NAME /tmp/archive`.
-Fleet keeps registry credentials outside the guest.
+To [clone an approved Git bundle](docs/sandbox-api.md#offline-git-checkouts),
+use `husker-fleet sandbox clone ID NAME /tmp/project`. Fleet keeps mirror
+credentials outside the guest.
 
 ## Migrate a Linux profile to a boot bundle
 

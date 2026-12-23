@@ -64,6 +64,12 @@ pub enum Action {
         package: String,
         path: String,
     },
+    /// Clone a profile-approved Git bundle into a new guest directory.
+    Clone {
+        id: String,
+        package: String,
+        path: String,
+    },
     /// Say the sandbox is still in use, restarting its renewal window.
     Renew { id: String },
     /// Release the sandbox; its guest is destroyed.
@@ -657,6 +663,20 @@ impl Client {
             Method::POST,
             &format!("/v1/sandboxes/{id}/packages"),
             Some(json!({"package":package,"path":path})),
+        )
+        .await
+    }
+
+    pub async fn clone_repository(
+        &self,
+        id: &str,
+        package: &str,
+        path: &str,
+    ) -> Result<Value, Failure> {
+        self.call(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/packages"),
+            Some(json!({"package":package,"path":path,"clone":true})),
         )
         .await
     }
@@ -1740,6 +1760,9 @@ impl Client {
             }
             Action::Ls => (self.call(Method::GET, "/v1/sandboxes", None).await?, 0),
             Action::Explain { id } => (self.explain(&id).await?, 0),
+            Action::Clone { id, package, path } => {
+                (self.clone_repository(&id, &package, &path).await?, 0)
+            }
             Action::Fetch { id, package, path } => {
                 (self.fetch_package(&id, &package, &path).await?, 0)
             }
@@ -2191,6 +2214,7 @@ pub fn schema() -> Value {
             {"name": "show", "mutating": false, "effects": "read_only", "cardinality": "single", "description": "One sandbox, also after it ended.", "args": [id], "output_fields": sandbox},
             {"name":"explain","mutating":false,"effects":"read_only","cardinality":"single","description":"Effective networking and packet drops since readiness; unavailable counts are null.","args":[id],"output_fields":[{"name":"enforcement","type":"string"},{"name":"denied_packets","type":"integer"},{"name":"observed_at","type":"string"},{"name":"baseline_at","type":"string"},{"name":"rules","type":"array"}]},
             {"name":"fetch","mutating":true,"effects":"remote_write","cardinality":"single","description":"Copy an approved package into the guest.","args":[id,{"name":"package","type":"string","required":true},{"name":"path","type":"string","required":true}],"output_fields":[{"name":"package","type":"string"},{"name":"path","type":"string"},{"name":"bytes_written","type":"integer"},{"name":"sha256","type":"string"}]},
+            {"name":"clone","mutating":true,"effects":"remote_write","cardinality":"single","description":"Clone an approved Git bundle into a new guest directory.","args":[id,{"name":"package","type":"string","required":true},{"name":"path","type":"string","required":true}],"output_fields":[{"name":"package","type":"string"},{"name":"path","type":"string"},{"name":"sha256","type":"string"}]},
             {"name": "renew", "mutating": true, "effects": "remote_write", "cardinality": "single", "description": "Say the sandbox is still in use. A profile with a renewal window ends a sandbox that is not renewed within it; expires_at shows the deadline. Never extends the profile lifetime.", "args": [id], "output_fields": sandbox},
             {"name": "rm", "mutating": true, "effects": "remote_write", "cardinality": "single", "description": "Release the sandbox; its guest and everything in it is destroyed. Safe to repeat.", "args": [id], "output_fields": sandbox},
             {

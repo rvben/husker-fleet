@@ -66,6 +66,11 @@ pub fn tool_definitions() -> Value {
             "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"package":{"type":"string"},"path":{"type":"string"}},"required":["id","package","path"]}
         },
         {
+            "name":"sandbox_clone",
+            "description":"Clone a Git bundle listed by sandbox_capacity into a new absolute guest directory without a remote.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"package":{"type":"string"},"path":{"type":"string"}},"required":["id","package","path"]}
+        },
+        {
             "name": "sandbox_show",
             "description": "Inspect one sandbox's state, expiry, and outcome.",
             "inputSchema": {
@@ -520,7 +525,7 @@ async fn dispatch_tool(client: &Client, name: &str, args: &Value) -> (Value, boo
             Ok(v) => (v, false),
             Err(f) => map_err(f),
         },
-        "sandbox_explain" | "sandbox_fetch" => {
+        "sandbox_explain" | "sandbox_fetch" | "sandbox_clone" => {
             let Some(id) = valid_uuid(args, "id") else {
                 return fail("invalid_id");
             };
@@ -533,7 +538,11 @@ async fn dispatch_tool(client: &Client, name: &str, args: &Value) -> (Value, boo
                 ) else {
                     return fail("invalid_request");
                 };
-                client.fetch_package(id, package, path).await
+                if name == "sandbox_clone" {
+                    client.clone_repository(id, package, path).await
+                } else {
+                    client.fetch_package(id, package, path).await
+                }
             };
             match result {
                 Ok(v) => (v, false),

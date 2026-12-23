@@ -148,7 +148,7 @@ JSON. A client sees only its own sandboxes; another client's ID answers
 | `POST /v1/sandboxes/{id}/files/write` `{"path", "data", "mode"?, "append"?}` | Write base64 `data`. The file is then owned by `runner_user`. |
 | `POST /v1/sandboxes/{id}/files/read` `{"path", "offset"?, "len"?}` | Read base64 `data`, with `size` and `total_size`. |
 | `GET /v1/sandboxes/{id}/egress` | Explain the ready sandbox's network and counted drops. |
-| `POST /v1/sandboxes/{id}/packages` `{"package","path"}` | Fetch a named archive into the ready guest. |
+| `POST /v1/sandboxes/{id}/packages` `{"package","path","clone"?}` | Fetch a named archive, or set `clone` to true to check out a Git bundle. |
 
 ### Inspect egress
 
@@ -207,6 +207,37 @@ revokes future transfers. A missing grant returns `package_not_allowed`;
 upstream failures return `package_unavailable` and invalid bytes return
 `package_digest_mismatch`. Audit events record the name and guest path.
 Clients never supply upstream URLs, HTTP headers or credentials.
+
+### Offline Git checkouts
+
+From a trusted checkout of an approved private repository, create a
+self-contained bundle and review the history reachable from HEAD. Everyone
+with access to the profile can read **all objects in the bundle**, including
+old revisions. Publish only history they are authorized to read.
+
+```sh
+git bundle create project.bundle HEAD
+git bundle verify project.bundle
+sha256sum project.bundle
+```
+
+Serve the file on the authenticated mirror and add a package grant named
+`project` using its HTTPS URL and SHA-256 as above. The existing 16 MiB limit
+applies. Use a Linux guest with Git, grep, mktemp and GNU coreutils.
+
+```sh
+husker-fleet sandbox clone "$id" project /tmp/project
+husker-fleet sandbox exec "$id" -- /usr/bin/git -C /tmp/project rev-parse HEAD
+```
+
+The MCP tool is `sandbox_clone` with `id`, `package` and `path`. The client
+receives the grant name, destination path and bundle digest. Fleet clones
+as the job user, verifies HEAD and removes the local origin before moving
+the checkout to a new directory. Existing paths are refused. A bundle
+containing only the HEAD ref produces a detached checkout. The guest can
+edit its copy. It has no upstream connection or push credentials. Submodules
+and Git LFS objects are not fetched. To refresh the checkout, publish a new
+bundle, update its grant and create a new lease.
 
 ### Match a sandbox
 

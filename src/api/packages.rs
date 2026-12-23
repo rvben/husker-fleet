@@ -11,6 +11,8 @@ const LIMIT: usize = 16 * 1024 * 1024;
 struct Install {
     package: String,
     path: String,
+    #[serde(default)]
+    clone: bool,
 }
 
 fn allowed(
@@ -128,7 +130,13 @@ async fn deliver(
     let current = authorize().await?;
     service
         .backend
-        .publish_package(&current, &temp, &install.path, &package.sha256)
+        .publish_package(
+            &current,
+            &temp,
+            &install.path,
+            &package.sha256,
+            install.clone,
+        )
         .await
         .map_err(Failure::from)?;
     Ok(bytes.len())
@@ -162,7 +170,11 @@ pub(super) async fn install(
             record(
                 &service.audit,
                 &lease,
-                "package_fetch_started",
+                if install.clone {
+                    "repository_clone_started"
+                } else {
+                    "package_fetch_started"
+                },
                 json!({"package":install.package,"path":install.path}),
                 None,
             );
@@ -178,16 +190,22 @@ pub(super) async fn install(
     record(
         &service.audit,
         &lease,
-        "package_fetch",
+        if install.clone {
+            "repository_clone"
+        } else {
+            "package_fetch"
+        },
         json!({"package":install.package,"path":install.path}),
         result.as_ref().err(),
     );
     let size = result?;
-    Ok(Json(json!({
-        "package": install.package, "path": install.path,
-        "sha256": spec?.sha256, "bytes_written": size
-    }))
-    .into_response())
+    let mut result = json!({
+        "package": install.package, "path": install.path, "sha256": spec?.sha256,
+    });
+    if !install.clone {
+        result["bytes_written"] = size.into();
+    }
+    Ok(Json(result).into_response())
 }
 
 #[cfg(test)]

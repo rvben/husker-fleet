@@ -132,9 +132,22 @@ pub(crate) fn exec_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.hyphenated().to_string() == id)
 }
 
-const PUBLISH_PACKAGE: &str = r#"sum=$(sha256sum < "$1")
+const PUBLISH_PACKAGE: &str = r#"trap 'rm -f -- "$1"' EXIT
+sum=$(sha256sum < "$1")
 test "${sum%% *}" = "$3"
-mv -fT -- "$1" "$2""#;
+if [ "$0" = clone ]; then
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+    git bundle list-heads "$1" HEAD | grep -q ' HEAD$'
+    work=$(mktemp -d -- "$1.XXXXXXXX")
+    trap 'rm -f -- "$1"; rm -rf -- "$work"' EXIT
+    git clone --quiet --template= -- "$1" "$work/repo"
+    git -C "$work/repo" rev-parse --verify 'HEAD^{commit}' >/dev/null
+    git -C "$work/repo" remote remove origin
+    mv -nT -- "$work/repo" "$2"
+    test ! -e "$work/repo"
+else
+    mv -fT -- "$1" "$2"
+fi"#;
 
 /// Commands and files in a leased guest. A direct job and an API client's
 /// sandbox both run their commands through `guest_exec` and read the output
@@ -357,15 +370,17 @@ impl HttpBackend {
         temp: &str,
         dest: &str,
         digest: &str,
+        clone: bool,
     ) -> Result<(), Refusal> {
         #[derive(Deserialize)]
         struct Output {
             exit_code: i32,
         }
+        let action = if clone { "clone" } else { "fetch" };
         let body = json!({
             "command": "/usr/sbin/runuser",
             "args": ["-u", lease.profile.runner_user, "--", "/bin/sh", "-eu", "-c",
-                     PUBLISH_PACKAGE, "fetch", temp, dest, digest],
+                     PUBLISH_PACKAGE, action, temp, dest, digest],
             "connect_timeout_secs": 5, "timeout_secs": 15
         });
         let result: Output = self
@@ -420,5 +435,99 @@ impl HttpBackend {
             return Err(Refusal::Unavailable);
         }
         Ok(written)
+    }
+}
+
+// Exercise the guest script with the same GNU mv semantics as the Linux image.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::PUBLISH_PACKAGE;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn clone_checks_the_bundle_and_leaves_no_remote() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let git = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+            let output = Command::new("git")
+                .current_dir(root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "{output:?}");
+            Ok(output.stdout)
+        };
+        git(&["init", "--template=", "source"])?;
+        fs::write(root.join("source/readme"), "approved")?;
+        git(&["-C", "source", "add", "readme"])?;
+        git(&[
+            "-C",
+            "source",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "-m",
+            "fixture",
+        ])?;
+        let bundle = root.join("source.bundle");
+        git(&[
+            "-C",
+            "source",
+            "bundle",
+            "create",
+            "../source.bundle",
+            "HEAD",
+        ])?;
+        let dest = root.join("checkout ' $(false)");
+        let staged = root.join(".fleet-test.part");
+        let complete = fs::read(&bundle)?;
+        let digest = crate::publish::sha256_hex(&complete);
+        let clone = |sha: &str| -> anyhow::Result<bool> {
+            fs::copy(&bundle, &staged)?;
+            let output = Command::new("/bin/sh")
+                .current_dir(root)
+                .args(["-eu", "-c", PUBLISH_PACKAGE, "clone"])
+                .arg(&staged)
+                .arg(&dest)
+                .arg(sha)
+                .output()?;
+            assert!(!staged.exists());
+            Ok(output.status.success())
+        };
+        assert!(!clone(&"0".repeat(64))?);
+        assert!(!dest.exists());
+        git(&[
+            "-C",
+            "source",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "next",
+        ])?;
+        git(&[
+            "-C",
+            "source",
+            "bundle",
+            "create",
+            "../source.bundle",
+            "HEAD~1..HEAD",
+        ])?;
+        assert!(!clone(&crate::publish::sha256_hex(&fs::read(&bundle)?))?);
+        assert!(!dest.exists());
+        fs::write(&bundle, complete)?;
+        assert!(clone(&digest)?);
+        assert_eq!(fs::read_to_string(dest.join("readme"))?, "approved");
+        assert!(git(&["-C", "checkout ' $(false)", "remote"])?.is_empty());
+        fs::write(dest.join("readme"), "local")?;
+        assert!(!clone(&digest)?);
+        assert_eq!(fs::read_to_string(dest.join("readme"))?, "local");
+        Ok(())
     }
 }
