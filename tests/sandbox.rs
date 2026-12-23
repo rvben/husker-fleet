@@ -152,6 +152,7 @@ async fn husker(
                 let temp=body["args"][8].as_str().unwrap();
                 let dest=body["args"][9].as_str().unwrap();
                 assert!(temp.contains(".fleet-"));
+                assert!(s.chowns.iter().any(|args| args[3] == temp));
                 let bytes=s.files.remove(temp).unwrap();
                 if body["args"][7] == "clone" {
                     assert!(body["args"][6].as_str().unwrap().contains("git clone"));
@@ -263,6 +264,12 @@ async fn husker(
             let path = body["path"].as_str().unwrap().to_owned();
             let data = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
             let append = body["append"].as_bool().unwrap();
+            // The Linux image protects files in sticky directories. The guest
+            // agent cannot reopen a staged file under /tmp after chown.
+            if append && path.starts_with("/tmp/.fleet-")
+                && s.chowns.iter().any(|args| args[3] == path) {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             if append && s.refuse_append {
                 return StatusCode::CONFLICT.into_response();
             }

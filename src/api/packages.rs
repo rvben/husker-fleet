@@ -120,7 +120,7 @@ async fn deliver(
         };
         let result = service
             .backend
-            .sandbox_write(&current, &write)
+            .write_chunk(&current, &write)
             .await
             .map_err(Failure::from)?;
         if result.bytes_written != chunk.len() as u64 {

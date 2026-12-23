@@ -376,6 +376,7 @@ impl HttpBackend {
         struct Output {
             exit_code: i32,
         }
+        self.hand_over_file(lease, temp).await?;
         let action = if clone { "clone" } else { "fetch" };
         let body = json!({
             "command": "/usr/sbin/runuser",
@@ -399,10 +400,18 @@ impl HttpBackend {
         lease: &Lease,
         write: &FileWrite,
     ) -> Result<FileWritten, Refusal> {
-        #[derive(Deserialize)]
-        struct Output {
-            exit_code: i32,
-        }
+        let written = self.write_chunk(lease, write).await?;
+        self.hand_over_file(lease, &write.path).await?;
+        Ok(written)
+    }
+
+    /// Keep a staged file owned by the agent until all appends finish.
+    /// Linux can refuse a reopen after chown in a sticky directory like /tmp.
+    pub(crate) async fn write_chunk(
+        &self,
+        lease: &Lease,
+        write: &FileWrite,
+    ) -> Result<FileWritten, Refusal> {
         let mut body = json!({
             "path": write.path,
             "data": write.data,
@@ -412,9 +421,15 @@ impl HttpBackend {
         if let Some(mode) = write.mode {
             body["mode"] = json!(mode);
         }
-        let written: FileWritten = self
-            .sandbox_call(lease, Method::POST, "/files/write", Some(body))
-            .await?;
+        self.sandbox_call(lease, Method::POST, "/files/write", Some(body))
+            .await
+    }
+
+    async fn hand_over_file(&self, lease: &Lease, path: &str) -> Result<(), Refusal> {
+        #[derive(Deserialize)]
+        struct Output {
+            exit_code: i32,
+        }
         let user = &lease.profile.runner_user;
         let owner: Output = self
             .sandbox_call(
@@ -425,7 +440,7 @@ impl HttpBackend {
                     "command": "/bin/chown",
                     // A link put in the file's place is itself handed over,
                     // never the file it points at.
-                    "args": ["-h", format!("{user}:"), "--", write.path],
+                    "args": ["-h", format!("{user}:"), "--", path],
                     "connect_timeout_secs": 5,
                     "timeout_secs": 10,
                 })),
@@ -434,7 +449,7 @@ impl HttpBackend {
         if owner.exit_code != 0 {
             return Err(Refusal::Unavailable);
         }
-        Ok(written)
+        Ok(())
     }
 }
 
