@@ -368,7 +368,9 @@ impl DemandSource for HttpBackend {
             .as_u64()
             .ok_or_else(|| anyhow::anyhow!("missing repository ID"))?;
         let mut runs = Vec::new();
-        for status in ["queued", "in_progress"] {
+        // A run can stay pending after its concurrency group is released while its
+        // job is already queued, so pending runs are read too.
+        for status in ["queued", "in_progress", "pending"] {
             runs.extend(
                 self.pages(
                     p,
@@ -387,11 +389,12 @@ impl DemandSource for HttpBackend {
             .ok_or_else(|| anyhow::anyhow!("invalid recent workflow runs"))?;
         let mut jobs = Vec::new();
         let mut seen_runs = HashSet::new();
-        for run in runs.iter().chain(
-            recent_runs
-                .iter()
-                .filter(|run| matches!(run["status"].as_str(), Some("queued" | "in_progress"))),
-        ) {
+        for run in runs.iter().chain(recent_runs.iter().filter(|run| {
+            matches!(
+                run["status"].as_str(),
+                Some("queued" | "in_progress" | "pending")
+            )
+        })) {
             let id = run["id"]
                 .as_u64()
                 .filter(|id| *id > 0)

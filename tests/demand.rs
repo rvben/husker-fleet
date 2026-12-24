@@ -251,11 +251,17 @@ async fn remote(State(mode): State<&'static str>, method: Method, uri: Uri) -> J
                     json!({"id":20,"status":"queued","event":"workflow_dispatch","head_repository":{"id":1}}),
                     json!({"id":30,"status":"completed","event":"push","head_repository":{"id":1}}),
                     json!({"id":40,"status":"queued","event":"pull_request","head_repository":{"id":2},"pull_requests":[{"head":{"repo":{"id":2}}}]}),
+                    json!({"id":60,"status":"pending","event":"push","head_repository":{"id":1}}),
                 ];
             }
             return Json(json!({"total_count":runs.len(),"workflow_runs":runs}));
         }
-        if query.contains("status=queued") {
+        if query.contains("status=pending") && mode == "pending-run" {
+            return Json(json!({"total_count":1,"workflow_runs":[
+                {"id":50,"status":"pending","event":"push","head_repository":{"id":1}}
+            ]}));
+        }
+        if query.contains("status=queued") || query.contains("status=pending") {
             return Json(json!({"total_count":0,"workflow_runs":[]}));
         }
         if mode.starts_with("workflow-run") {
@@ -273,6 +279,17 @@ async fn remote(State(mode): State<&'static str>, method: Method, uri: Uri) -> J
     if path.ends_with("/20/jobs") && mode == "missing-from-filter" {
         return Json(
             json!({"total_count":1,"jobs":[{"id":21,"status":"queued","labels":["fleet-pilot-linux"]}]}),
+        );
+    }
+    // GitHub can leave a run pending after its job is queued.
+    if path.ends_with("/50/jobs") && mode == "pending-run" {
+        return Json(
+            json!({"total_count":1,"jobs":[{"id":51,"status":"queued","labels":["fleet-pilot-linux"]}]}),
+        );
+    }
+    if path.ends_with("/60/jobs") && mode == "missing-from-filter" {
+        return Json(
+            json!({"total_count":1,"jobs":[{"id":61,"status":"queued","labels":["fleet-pilot-linux"]}]}),
         );
     }
     if path.ends_with("/10/jobs") {
@@ -296,6 +313,7 @@ async fn real_http_discovery_finds_queued_jobs_in_running_workflows_and_fails_cl
     for mode in [
         "normal",
         "missing-from-filter",
+        "pending-run",
         "fork",
         "public",
         "partial",
@@ -313,12 +331,12 @@ async fn real_http_discovery_finds_queued_jobs_in_running_workflows_and_fails_cl
         }
         let result = backend.snapshot(&config.profiles[0]).await;
         match mode {
-            "normal" | "missing-from-filter" | "workflow-run-enabled" => {
+            "normal" | "missing-from-filter" | "pending-run" | "workflow-run-enabled" => {
                 let s = result.unwrap();
-                let expected = if mode == "missing-from-filter" {
-                    vec![13, 21]
-                } else {
-                    vec![13]
+                let expected = match mode {
+                    "missing-from-filter" => vec![13, 21, 61],
+                    "pending-run" => vec![13, 51],
+                    _ => vec![13],
                 };
                 assert_eq!(
                     s.jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
@@ -459,6 +477,7 @@ async fn admission_refresh_reads_only_waiting_repositories_and_shares_platform_r
             format!("/repos/{repo}"),
             format!("/repos/{repo}/actions/runs?status=queued&per_page=100&page=1"),
             format!("/repos/{repo}/actions/runs?status=in_progress&per_page=100&page=1"),
+            format!("/repos/{repo}/actions/runs?status=pending&per_page=100&page=1"),
             format!("/repos/{repo}/actions/runs?per_page=20"),
         ]
     );
