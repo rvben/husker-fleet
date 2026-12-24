@@ -230,15 +230,16 @@ impl AppAuth {
             .bearer_auth(jwt).header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .json(&serde_json::json!({"permissions": {"administration":"write", "actions":"read", "metadata":"read"}}))
-            .send().await.map_err(|_| anyhow::anyhow!("GitHub App token endpoint unavailable"))?;
+            .send().await.map_err(|error| anyhow::anyhow!(crate::ports::transport_cause(&error)).context("GitHub App token endpoint unavailable"))?;
         ensure!(
             response.status().is_success(),
-            "GitHub App token request refused"
+            "GitHub App token request refused: {}",
+            crate::ports::status_cause(&response)
         );
-        let token: Token = response
-            .json()
-            .await
-            .map_err(|_| anyhow::anyhow!("invalid GitHub App token response"))?;
+        let token: Token = response.json().await.map_err(|error| {
+            anyhow::anyhow!(crate::ports::transport_cause(&error))
+                .context("invalid GitHub App token response")
+        })?;
         ensure!(
             !token.token.is_empty() && token.expires_at.timestamp() > now + 300,
             "GitHub App token has insufficient lifetime"

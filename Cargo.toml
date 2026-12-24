@@ -27,5 +27,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signa
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [lints.clippy]
 unwrap_used = "deny"

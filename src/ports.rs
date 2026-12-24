@@ -31,6 +31,51 @@ impl std::fmt::Display for RemoteFailure {
 }
 impl std::error::Error for RemoteFailure {}
 
+impl RemoteFailure {
+    /// Classify a failure and keep its cause in the error chain. The displayed
+    /// message is still the classification; `{:#}` adds the cause.
+    fn because(kind: FailureKind, cause: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::msg(cause.into()).context(Self(kind))
+    }
+}
+
+/// Describe a transport error in fixed words, because reqwest's own message can
+/// contain the request URL.
+pub(crate) fn transport_cause(error: &reqwest::Error) -> &'static str {
+    use std::error::Error;
+    if error.is_timeout() {
+        "timed out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else if error.is_builder() {
+        "invalid request"
+    } else if error
+        .source()
+        .is_some_and(|source| source.is::<serde_json::Error>())
+    {
+        "unexpected content"
+    } else {
+        "connection interrupted"
+    }
+}
+
+/// Describe an unsuccessful response by its status and rate limit headers only.
+pub(crate) fn status_cause(response: &reqwest::Response) -> String {
+    let status = response.status().as_u16();
+    let headers = response.headers();
+    let limited = status == 429
+        || status == 403
+            && (headers.contains_key(reqwest::header::RETRY_AFTER)
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|remaining| remaining.as_bytes() == b"0"));
+    if limited {
+        format!("HTTP {status}, rate limited")
+    } else {
+        format!("HTTP {status}")
+    }
+}
+
 /// Marks a failure coming from an external CI provider (GitHub / Gitea) rather
 /// than the virtualization host, so provider outages never trip host circuit breakers.
 /// Preserves the wrapped error's exact message as its `Display` output.
@@ -892,16 +937,18 @@ impl HttpBackend {
     ) -> Result<Option<T>> {
         let (missing_ok, timeout) = policy;
         let github = origin == self.github_origin && !path.starts_with("/api/v1/");
+        let credential_unavailable =
+            || RemoteFailure::because(FailureKind::NotSent, "credential unavailable");
         let token = if github {
             if let Some(app) = &self.app {
                 app.token(&self.client, &self.github_origin)
                     .await
-                    .map_err(|_| RemoteFailure(FailureKind::NotSent))?
+                    .map_err(|error| error.context(RemoteFailure(FailureKind::NotSent)))?
             } else {
-                (self.secret_source)(token_env).map_err(|_| RemoteFailure(FailureKind::NotSent))?
+                (self.secret_source)(token_env).map_err(|_| credential_unavailable())?
             }
         } else {
-            (self.secret_source)(token_env).map_err(|_| RemoteFailure(FailureKind::NotSent))?
+            (self.secret_source)(token_env).map_err(|_| credential_unavailable())?
         };
         let mut request = self
             .client
@@ -921,17 +968,21 @@ impl HttpBackend {
         }
         // Never propagate response bodies, request URLs, headers, or credential-bearing specs.
         let response = request.send().await.map_err(|error| {
-            RemoteFailure(if error.is_connect() || error.is_builder() {
-                FailureKind::NotSent
-            } else {
-                FailureKind::Ambiguous
-            })
+            RemoteFailure::because(
+                if error.is_connect() || error.is_builder() {
+                    FailureKind::NotSent
+                } else {
+                    FailureKind::Ambiguous
+                },
+                transport_cause(&error),
+            )
         })?;
         if response.status() == StatusCode::NOT_FOUND && missing_ok {
             return Ok(None);
         }
         if !response.status().is_success() {
             let status = response.status();
+            let cause = status_cause(&response);
             if status == StatusCode::TOO_MANY_REQUESTS
                 && method == Method::POST
                 && path == "/v1/vms"
@@ -939,7 +990,7 @@ impl HttpBackend {
             {
                 return Err(RemoteFailure(FailureKind::HostMemoryPressure).into());
             }
-            return Err(RemoteFailure(
+            return Err(RemoteFailure::because(
                 if status.is_client_error()
                     && status != StatusCode::REQUEST_TIMEOUT
                     && status != StatusCode::TOO_MANY_REQUESTS
@@ -949,14 +1000,14 @@ impl HttpBackend {
                 } else {
                     FailureKind::Ambiguous
                 },
-            )
-            .into());
+                cause,
+            ));
         }
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        Ok(Some(response.json().await.map_err(|_| {
-            anyhow::anyhow!("invalid remote JSON response")
+        Ok(Some(response.json().await.map_err(|error| {
+            anyhow::anyhow!(transport_cause(&error)).context("invalid remote JSON response")
         })?))
     }
 

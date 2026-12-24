@@ -4,7 +4,7 @@ use crate::{
     ports::{HttpBackend, runner_labels},
     store::Store,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use reqwest::Method;
@@ -37,7 +37,11 @@ pub struct Observation {
     pub profile: Profile,
     pub observed_at: i64,
     pub snapshot: Option<Snapshot>,
+    /// Why the snapshot is missing.
+    pub failure: Option<String>,
 }
+
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Bound concurrency and each repository's request budget. The caller runs this
 /// in a background task so GitHub latency never blocks VM expiry or cleanup.
@@ -53,17 +57,25 @@ pub async fn observe<S: DemandSource>(config: &Config, source: &S) -> Vec<Observ
             // A request started before reservation cannot authorize creation,
             // even if GitHub only completes its response after the slot opens.
             let observed_at = chrono::Utc::now().timestamp();
-            let snapshot =
-                tokio::time::timeout(Duration::from_secs(20), source.snapshot(&profiles[0]))
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+            let (snapshot, failure) =
+                match tokio::time::timeout(SNAPSHOT_TIMEOUT, source.snapshot(&profiles[0])).await {
+                    Ok(Ok(snapshot)) => (Some(snapshot), None),
+                    Ok(Err(error)) => (None, Some(format!("{error:#}"))),
+                    Err(_) => (
+                        None,
+                        Some(format!(
+                            "discovery exceeded {} seconds",
+                            SNAPSHOT_TIMEOUT.as_secs()
+                        )),
+                    ),
+                };
             profiles
                 .into_iter()
                 .map(|p| Observation {
                     profile: p,
                     observed_at,
                     snapshot: snapshot.clone(),
+                    failure: failure.clone(),
                 })
                 .collect()
         })
@@ -151,6 +163,8 @@ pub struct Report {
     pub added: usize,
     pub cancelled: usize,
     pub issue: Option<&'static str>,
+    /// The cause of a `discovery_unavailable` issue.
+    pub reason: Option<String>,
 }
 
 /// Reconcile desired idle capacity, not job-to-runner assignments: providers may
@@ -198,6 +212,7 @@ pub fn apply(
             added: 0,
             cancelled: 0,
             issue: None,
+            reason: None,
         };
         if let Some(snapshot) = &o.snapshot {
             if &o.profile != p {
@@ -286,6 +301,7 @@ pub fn apply(
         } else {
             // Incomplete observations cannot prove that demand disappeared.
             report.issue = Some("discovery_unavailable");
+            report.reason = o.failure.clone();
         }
         store.observation(
             &format!("discovery:{}", p.id),
@@ -359,7 +375,7 @@ impl DemandSource for HttpBackend {
         if p.gitea.is_some() {
             return self.gitea_snapshot(p).await;
         }
-        let repo = self.github_page(p, "").await?;
+        let repo = self.github_page(p, "").await.context("repository")?;
         ensure!(
             repo["private"] == true,
             "automatic runners require a private repository"
@@ -377,13 +393,17 @@ impl DemandSource for HttpBackend {
                     &format!("/actions/runs?status={status}"),
                     "workflow_runs",
                 )
-                .await?,
+                .await
+                .with_context(|| format!("{status} workflow runs"))?,
             );
         }
         // The status-filtered lists can temporarily omit a newly queued run.
         // Check one recent page without the status filter. The paginated queries
         // above still find older active runs beyond this page.
-        let recent = self.github_page(p, "/actions/runs?per_page=20").await?;
+        let recent = self
+            .github_page(p, "/actions/runs?per_page=20")
+            .await
+            .context("recent workflow runs")?;
         let recent_runs = recent["workflow_runs"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("invalid recent workflow runs"))?;
@@ -426,10 +446,14 @@ impl DemandSource for HttpBackend {
             }
             for job in self
                 .pages(p, &format!("/actions/runs/{id}/jobs?filter=latest"), "jobs")
-                .await?
+                .await
+                .with_context(|| format!("jobs of workflow run {id}"))?
             {
                 if job["status"] == "queued" {
-                    jobs.push(serde_json::from_value::<Job>(job)?);
+                    jobs.push(
+                        serde_json::from_value::<Job>(job)
+                            .map_err(|_| anyhow::anyhow!("invalid queued job"))?,
+                    );
                 }
             }
         }
@@ -437,7 +461,9 @@ impl DemandSource for HttpBackend {
         let runners = if jobs.is_empty() {
             Vec::new()
         } else {
-            self.pages(p, "/actions/runners", "runners").await?
+            self.pages(p, "/actions/runners", "runners")
+                .await
+                .context("runners")?
         };
         Ok(Snapshot {
             jobs,

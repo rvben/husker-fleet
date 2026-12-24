@@ -32,6 +32,7 @@ fn observation(c: &Config, jobs: Vec<Job>) -> Observation {
     Observation {
         profile: c.profiles[0].clone(),
         observed_at: NOW,
+        failure: None,
         snapshot: Some(Snapshot {
             jobs,
             ..Snapshot::default()
@@ -104,10 +105,15 @@ fn outages_and_stale_observations_cannot_cancel_or_allocate() {
     s.enqueue(&c.profiles[0], "auto:pending").unwrap();
     let mut o = observation(&c, vec![]);
     o.snapshot = None;
-    assert_eq!(
-        demand::apply(&mut s, &c, vec![o], NOW).unwrap()[0].issue,
-        Some("discovery_unavailable")
-    );
+    o.failure = Some("queued workflow runs: HTTP 502".into());
+    let report = demand::apply(&mut s, &c, vec![o], NOW).unwrap();
+    assert_eq!(report[0].issue, Some("discovery_unavailable"));
+    let stored = s
+        .observation_value(&format!("discovery:{}", c.profiles[0].id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["issue"], "discovery_unavailable");
+    assert_eq!(stored["reason"], "queued workflow runs: HTTP 502");
     assert_eq!(
         demand::apply(&mut s, &c, vec![observation(&c, vec![])], NOW + 181).unwrap()[0].issue,
         Some("discovery_stale")
@@ -518,4 +524,129 @@ fn dedicated_linux_arm64_profile_only_supplies_jobs_requesting_its_label() {
     let report = demand::apply(&mut s, &c, vec![observation(&c, vec![job])], NOW).unwrap();
     assert_eq!(report[0].added, 1);
     assert_eq!(s.all().unwrap()[0].profile.labels, [label]);
+}
+
+#[tokio::test]
+async fn failed_discovery_reports_which_read_failed_and_why() {
+    use axum::{
+        http::StatusCode,
+        response::{IntoResponse, Response},
+    };
+    async fn failing(State(mode): State<&'static str>, uri: Uri) -> Response {
+        let query = uri.query().unwrap_or_default();
+        if !uri.path().ends_with("/actions/runs") {
+            return Json(json!({"id":1,"private":true})).into_response();
+        }
+        if query.contains("status=in_progress") {
+            match mode {
+                "outage" => {
+                    return (StatusCode::BAD_GATEWAY, "secret-response-body").into_response();
+                }
+                "limited" => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        [("x-ratelimit-remaining", "0")],
+                        "secret-response-body",
+                    )
+                        .into_response();
+                }
+                "forbidden" => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        [("x-ratelimit-remaining", "4000")],
+                        "secret-response-body",
+                    )
+                        .into_response();
+                }
+                "malformed" => return "secret-response-body".into_response(),
+                "shifted" => {
+                    return Json(json!({"total_count":2,"workflow_runs":[{"id":7},{"id":7}]}))
+                        .into_response();
+                }
+                _ => panic!("unexpected mode {mode}"),
+            }
+        }
+        Json(json!({"total_count":0,"workflow_runs":[]})).into_response()
+    }
+    for (mode, expected) in [
+        (
+            "outage",
+            "in_progress workflow runs: remote request outcome is ambiguous: HTTP 502",
+        ),
+        (
+            "limited",
+            "in_progress workflow runs: remote request was rejected: HTTP 403, rate limited",
+        ),
+        (
+            "forbidden",
+            "in_progress workflow runs: remote request was rejected: HTTP 403",
+        ),
+        (
+            "malformed",
+            "in_progress workflow runs: invalid remote JSON response: unexpected content",
+        ),
+        (
+            "shifted",
+            "in_progress workflow runs: unstable discovery pagination",
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(failing).with_state(mode);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend =
+            HttpBackend::with_secret_source(&origin, |_| Ok("secret-token".into())).unwrap();
+        let observed = demand::observe(&config(), &backend).await;
+        assert!(observed[0].snapshot.is_none());
+        assert_eq!(observed[0].failure.as_deref(), Some(expected), "{mode}");
+        // Retry and cleanup decisions depend on the failure class underneath.
+        let error = backend.snapshot(&config().profiles[0]).await.err().unwrap();
+        assert_eq!(
+            husker_fleet::ports::definitely_not_applied(
+                &husker_fleet::ports::ProviderFailure::wrap(error)
+            ),
+            matches!(mode, "limited" | "forbidden"),
+            "{mode}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    // Port 1 refuses the connection. The reason must not contain the address.
+    let backend =
+        HttpBackend::with_secret_source("http://127.0.0.1:1", |_| Ok("secret-token".into()))
+            .unwrap();
+    assert_eq!(
+        demand::observe(&config(), &backend).await[0]
+            .failure
+            .as_deref(),
+        Some("repository: remote request was not sent: connection failed")
+    );
+    let backend = HttpBackend::with_secret_source("http://127.0.0.1:1", |name| {
+        anyhow::bail!("no value for {name}")
+    })
+    .unwrap();
+    assert_eq!(
+        demand::observe(&config(), &backend).await[0]
+            .failure
+            .as_deref(),
+        Some("repository: remote request was not sent: credential unavailable")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_that_never_answers_reports_the_time_limit() {
+    struct Silent;
+    #[async_trait::async_trait]
+    impl DemandSource for Silent {
+        async fn snapshot(&self, _: &husker_fleet::config::Profile) -> anyhow::Result<Snapshot> {
+            std::future::pending().await
+        }
+    }
+    let observed = demand::observe(&config(), &Silent).await;
+    assert!(observed[0].snapshot.is_none());
+    assert_eq!(
+        observed[0].failure.as_deref(),
+        Some("discovery exceeded 20 seconds")
+    );
 }

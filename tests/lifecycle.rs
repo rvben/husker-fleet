@@ -823,6 +823,7 @@ async fn freed_slot_revalidates_stale_automatic_demand_before_creating_any_vm() 
     let observe = |at, queued| Observation {
         profile: cfg.profiles[0].clone(),
         observed_at: at,
+        failure: None,
         snapshot: Some(Snapshot {
             jobs: if queued {
                 vec![Job {

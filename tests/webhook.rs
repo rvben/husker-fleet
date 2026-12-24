@@ -338,6 +338,7 @@ fn failed_authoritative_reads_remain_pending_and_cannot_supply_capacity() {
         profile: config.profiles[0].clone(),
         observed_at: 200,
         snapshot: None,
+        failure: Some("test outage".into()),
     }];
     demand::apply_notification_refresh(&mut store, &config, observations, &hints, 200).unwrap();
     assert_eq!(store.webhook_hints().unwrap(), hints);

@@ -213,6 +213,7 @@ fn demand_with_equal_repository_and_job_ids_stays_provider_scoped() {
             .map(|profile| Observation {
                 profile: profile.clone(),
                 observed_at: now,
+                failure: None,
                 snapshot: Some(Snapshot {
                     jobs: vec![Job {
                         id: 9,

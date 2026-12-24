@@ -227,6 +227,7 @@ fn automatic_burst_scales_across_hosts_then_withdraws_unsent_capacity() {
     let observation = |count| Observation {
         profile: c.profiles[0].clone(),
         observed_at: NOW,
+        failure: None,
         snapshot: Some(Snapshot {
             jobs: (1..=count)
                 .map(|id| Job {
