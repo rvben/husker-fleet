@@ -563,6 +563,9 @@ async fn failed_discovery_reports_which_read_failed_and_why() {
                     return Json(json!({"total_count":2,"workflow_runs":[{"id":7},{"id":7}]}))
                         .into_response();
                 }
+                "short" => {
+                    return Json(json!({"total_count":1,"workflow_runs":[]})).into_response();
+                }
                 _ => panic!("unexpected mode {mode}"),
             }
         }
@@ -588,6 +591,10 @@ async fn failed_discovery_reports_which_read_failed_and_why() {
         (
             "shifted",
             "in_progress workflow runs: unstable discovery pagination",
+        ),
+        (
+            "short",
+            "in_progress workflow runs: incomplete discovery pagination: 0 of 1 listed",
         ),
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -632,6 +639,58 @@ async fn failed_discovery_reports_which_read_failed_and_why() {
             .as_deref(),
         Some("repository: remote request was not sent: credential unavailable")
     );
+}
+
+/// GitHub can count a run that its list leaves out, or repeat a run across pages, while
+/// runs change state. The next read settles it, so the jobs must still be discovered.
+#[tokio::test]
+async fn discovery_rereads_a_list_that_disagrees_with_its_own_count() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for stale in [
+        json!({"total_count":1,"workflow_runs":[]}),
+        json!({"total_count":2,"workflow_runs":[{"id":10},{"id":10}]}),
+    ] {
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let reads = reads.clone();
+            move |uri: Uri| {
+                let (reads, stale) = (reads.clone(), stale.clone());
+                async move {
+                    let query = uri.query().unwrap_or_default();
+                    Json(if query.contains("status=queued") {
+                        if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            stale
+                        } else {
+                            json!({"total_count":1,"workflow_runs":[
+                                {"id":10,"status":"queued","event":"push","head_repository":{"id":1}}
+                            ]})
+                        }
+                    } else if uri.path().ends_with("/actions/runs") {
+                        json!({"total_count":0,"workflow_runs":[]})
+                    } else if uri.path().ends_with("/jobs") {
+                        json!({"total_count":1,"jobs":[
+                            {"id":11,"status":"queued","labels":["fleet-pilot-linux"]}
+                        ]})
+                    } else if uri.path().ends_with("/runners") {
+                        json!({"total_count":0,"runners":[]})
+                    } else {
+                        json!({"id":1,"private":true})
+                    })
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = HttpBackend::with_secret_source(&origin, |_| Ok("fake".into())).unwrap();
+        let observed = demand::observe(&config(), &backend).await;
+        assert_eq!(observed[0].failure, None);
+        let jobs = &observed[0].snapshot.as_ref().unwrap().jobs;
+        assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [11]);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

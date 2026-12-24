@@ -43,6 +43,10 @@ pub struct Observation {
 
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Pauses before rereading a list that contradicts its own count. Together they leave
+/// most of the snapshot time for the reads themselves.
+const REREAD_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+
 /// Bound concurrency and each repository's request budget. The caller runs this
 /// in a background task so GitHub latency never blocks VM expiry or cleanup.
 pub async fn observe<S: DemandSource>(config: &Config, source: &S) -> Vec<Observation> {
@@ -337,7 +341,29 @@ impl HttpBackend {
         .ok_or_else(|| anyhow::anyhow!("empty GitHub response"))
     }
 
+    /// Read a whole list. While runs change state GitHub can count a row that it does not
+    /// list, or repeat a row across pages. A row could be missing from such an answer, so
+    /// it is read again and never accepted. Request failures are returned at once.
     async fn pages(&self, p: &Profile, path: &str, field: &str) -> Result<Vec<Value>> {
+        let mut delays = REREAD_DELAYS.iter();
+        loop {
+            match self.read_pages(p, path, field).await? {
+                Ok(rows) => return Ok(rows),
+                Err(contradiction) => match delays.next() {
+                    Some(delay) => tokio::time::sleep(*delay).await,
+                    None => anyhow::bail!(contradiction),
+                },
+            }
+        }
+    }
+
+    /// The inner error describes a list that contradicts itself.
+    async fn read_pages(
+        &self,
+        p: &Profile,
+        path: &str,
+        field: &str,
+    ) -> Result<std::result::Result<Vec<Value>, String>> {
         let mut rows = Vec::new();
         let mut ids = HashSet::new();
         for page in 1..=10 {
@@ -357,13 +383,20 @@ impl HttpBackend {
                     .as_u64()
                     .filter(|id| *id > 0)
                     .ok_or_else(|| anyhow::anyhow!("invalid remote ID"))?;
-                ensure!(ids.insert(id), "unstable discovery pagination");
+                if !ids.insert(id) {
+                    return Ok(Err("unstable discovery pagination".into()));
+                }
                 rows.push(item.clone());
             }
             if rows.len() as u64 >= total {
-                return Ok(rows);
+                return Ok(Ok(rows));
             }
-            ensure!(!items.is_empty(), "incomplete discovery pagination");
+            if items.is_empty() {
+                return Ok(Err(format!(
+                    "incomplete discovery pagination: {} of {total} listed",
+                    rows.len()
+                )));
+            }
         }
         anyhow::bail!("discovery pagination limit exceeded")
     }
