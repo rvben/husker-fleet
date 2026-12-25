@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.4](https://github.com/rvben/husker-fleet/compare/v0.1.3...v0.1.4) - 2026-12-26
+
+### Fixed
+
+- **github**: report a runner whose release GitHub refuses ([c9bbdbf](https://github.com/rvben/husker-fleet/commit/c9bbdbfa4a191e1c10de3f3c05d23f948c30d8bf))
+- **discovery**: reread a GitHub list that disagrees with its own count ([41d1ced](https://github.com/rvben/husker-fleet/commit/41d1ced9b47554433ad52d896013ce07cdfca52a))
+- **discovery**: report why reading a repository failed ([18529a9](https://github.com/rvben/husker-fleet/commit/18529a910f8e3584b85fcb5d247319be7ccbb965))
+- **discovery**: find queued jobs in pending GitHub runs ([b5cc7ee](https://github.com/rvben/husker-fleet/commit/b5cc7ee5c8c67220868ab4cfc63142ff9534671e))
+
 ## [0.1.3](https://github.com/rvben/husker-fleet/compare/v0.1.2...v0.1.3) - 2026-12-23
 
 ### Added
