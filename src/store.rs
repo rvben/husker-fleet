@@ -70,7 +70,7 @@ pub struct Lease {
     pub cancelled: bool,
     pub outcome: Option<String>,
     pub issue: Option<String>,
-    /// Why provisioning failed, as a bounded code the lease's owner may see.
+    /// Why provisioning or the runner failed, as a bounded code the lease's owner may see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     /// A sandbox whose profile asks for renewal ends at this time unless its

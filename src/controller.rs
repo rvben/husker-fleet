@@ -1546,6 +1546,12 @@ impl<B: Backend> Controller<B> {
                         );
                         if l.outcome.as_deref() == Some("runner_failed") {
                             l.failed_at = Some(now);
+                            // The guest and its log are gone by the time anyone looks.
+                            if l.profile.gitea.is_none()
+                                && session.exit_code == Some(crate::ports::RUNNER_VERSION_REFUSED)
+                            {
+                                l.failure = Some("runner_version_refused".into());
+                            }
                         }
                         l.phase = "cleaning".into();
                     }

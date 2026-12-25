@@ -22,6 +22,7 @@ struct Remote {
     runner: Option<Value>,
     session: Option<Value>,
     complete: bool,
+    runner_exit_code: i32,
     create_status: Option<StatusCode>,
     create_error: Option<Value>,
     repo_status: Option<StatusCode>,
@@ -283,7 +284,7 @@ async fn dispatch(
         let mut session = s.session.clone().unwrap();
         if s.complete {
             session["state"] = json!("completed");
-            session["exit_code"] = json!(if s.direct { 7 } else { 0 });
+            session["exit_code"] = json!(if s.direct { 7 } else { s.runner_exit_code });
         }
         if s.direct && path.ends_with("/events") {
             if s.direct_events_unavailable {
@@ -1492,6 +1493,100 @@ async fn unspecified_initrd_is_omitted_for_daemon_default_resolution() {
     );
     server.abort();
     let _ = server.await;
+}
+
+/// Runs the submitted start command like the guest does, against a stand-in for
+/// GitHub's `run.sh` whose runner release is refused. That script exits 0 unless
+/// the variable is exactly `1`.
+fn refused_runner_exit_code(submission: &Value) -> i32 {
+    let args: Vec<&str> = submission["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    let env = submission["env"].as_object().unwrap();
+    // sudo drops every variable it is not told to keep; runuser keeps them all.
+    let kept: Vec<&str> = if submission["command"] == "/usr/bin/sudo" {
+        args.iter()
+            .find_map(|arg| arg.strip_prefix("--preserve-env="))
+            .unwrap()
+            .split(',')
+            .collect()
+    } else {
+        env.keys().map(String::as_str).collect()
+    };
+    let shell = args.iter().position(|arg| *arg == "/bin/sh").unwrap();
+    let (script, options) = args[shell + 1..].split_last().unwrap();
+
+    let runner = tempfile::tempdir().unwrap();
+    std::fs::write(
+        runner.path().join("run.sh"),
+        "#!/bin/sh\n\
+         [ -n \"$ACTIONS_RUNNER_INPUT_JITCONFIG\" ] || exit 64\n\
+         [ \"$ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE\" = 1 ] && exit 7\n\
+         exit 0\n",
+    )
+    .unwrap();
+    let script = script
+        .replace("/opt/actions-runner", runner.path().to_str().unwrap())
+        .replace("./run.sh", "/bin/sh ./run.sh");
+    std::process::Command::new("/bin/sh")
+        .args(options)
+        .arg(script)
+        .env_clear()
+        .envs(
+            kept.iter()
+                .filter_map(|name| Some((name, env.get(*name)?.as_str()?))),
+        )
+        .status()
+        .unwrap()
+        .code()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn refused_runner_release_is_reported_as_a_failure() {
+    for macos in [false, true] {
+        let (mut cfg, mut c, remote, server) = fixture().await;
+        if macos {
+            use_mac(&mut cfg, &mut c);
+            remote.lock().unwrap().macos = true;
+        }
+        for _ in 0..4 {
+            c.tick(&cfg, chrono::Utc::now().timestamp()).await.unwrap();
+        }
+        assert_eq!(c.store.all().unwrap()[0].phase, "running");
+        {
+            let mut r = remote.lock().unwrap();
+            let (_, _, submission) = r
+                .requests
+                .iter()
+                .find(|(_, path, _)| path.ends_with("/session-submissions"))
+                .unwrap();
+            r.runner_exit_code = refused_runner_exit_code(submission);
+            r.complete = true;
+        }
+        let now = chrono::Utc::now().timestamp();
+        for _ in 0..3 {
+            c.tick(&cfg, now).await.unwrap();
+        }
+
+        let lease = &c.store.all().unwrap()[0];
+        assert!(lease.terminal());
+        assert_eq!(lease.outcome.as_deref(), Some("runner_failed"), "{macos}");
+        assert_eq!(lease.failure.as_deref(), Some("runner_version_refused"));
+        assert_eq!(lease.failed_at, Some(now));
+        let report = husker_fleet::health::report(&c.store, now).unwrap();
+        assert!(
+            report
+                .alerts
+                .iter()
+                .any(|a| a.code == "recent_runner_failure")
+        );
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 #[tokio::test]

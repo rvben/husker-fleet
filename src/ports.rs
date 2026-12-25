@@ -1878,4 +1878,9 @@ test -x /usr/bin/sudo
 /usr/bin/sudo -n -H -u "$FLEET_USER" -- /bin/test -w /opt/actions-runner
 "#;
 
-const RUNNER_COMMAND: &str = "cd /opt/actions-runner; exec ./run.sh";
+/// Exit code of a GitHub runner whose release GitHub no longer gives jobs.
+pub const RUNNER_VERSION_REFUSED: i32 = 7;
+/// GitHub's `run.sh` exits 0 for a refused release unless the variable is exactly `1`.
+/// The guest shell sets it, so sudo on macOS needs no further variable to preserve.
+const RUNNER_COMMAND: &str = "cd /opt/actions-runner; \
+    export ACTIONS_RUNNER_RETURN_VERSION_DEPRECATED_EXIT_CODE=1; exec ./run.sh";
