@@ -41,7 +41,7 @@ struct Remote {
     filtered_egress: Option<Value>,
     public_egress_deny: Option<Value>,
     omit_public_egress_confirmation: bool,
-    preflight_rejected: bool,
+    preflight_exit: i32,
     not_ready: bool,
     readiness_unavailable: bool,
     requests: Vec<(Method, String, Value)>,
@@ -223,10 +223,8 @@ async fn dispatch(
         } else {
             assert!(body["args"][2].as_str().unwrap().contains("uname -m"));
         }
-        return Json(
-            json!({"exit_code": if s.preflight_rejected {1} else {0}, "stdout": "", "stderr": ""}),
-        )
-        .into_response();
+        return Json(json!({"exit_code": s.preflight_exit, "stdout": "", "stderr": ""}))
+            .into_response();
     }
     if path.ends_with("/session-submissions") {
         if s.direct {
@@ -787,7 +785,7 @@ async fn macos_cold_start_uses_apple_vz_runs_unprivileged_and_returns_to_zero() 
         {
             let mut r = remote.lock().unwrap();
             r.macos = true;
-            r.preflight_rejected = reject_preflight;
+            r.preflight_exit = i32::from(reject_preflight);
             assert!(r.vm.is_none() && r.runner.is_none());
         }
         assert!(c.backend.probe(&cfg).await.unwrap().passed());
@@ -874,6 +872,57 @@ async fn linux_boot_timeout_is_scoped_to_the_reserved_host_and_original_deadline
                 );
             }
         }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_image_check_that_ran_out_of_time_is_repeated_within_the_boot_budget() {
+    // What the repeated check reports, and how the lease ends up.
+    for (exit, phase, failure) in [
+        (0, "running", None),
+        (1, "cleaning", Some("image_check_failed")),
+        (124, "cleaning", Some("boot_timed_out")),
+    ] {
+        let (cfg, mut c, remote, server) = fixture().await;
+        let timeouts =
+            std::collections::BTreeMap::from([(cfg.hosts[0].id.clone(), 480.try_into().unwrap())]);
+        remote.lock().unwrap().preflight_exit = 124;
+        let now = chrono::Utc::now().timestamp();
+        for _ in 0..3 {
+            c.reconcile(&cfg, now, true, &timeouts).await.unwrap();
+        }
+        let booting = c.store.all().unwrap()[0].clone();
+        let start = booting.deadline.unwrap() - i64::from(booting.profile.lifetime_secs);
+        let sent = |path: &str| {
+            let r = remote.lock().unwrap();
+            let matches =
+                |(m, p, _): &&(Method, String, Value)| *m == Method::POST && p.ends_with(path);
+            r.requests.iter().filter(matches).count()
+        };
+        // Each check that runs out of time leaves the other leases room before
+        // the next one, which asks the guest again.
+        for (after, checks) in [(5, 1), (200, 2), (229, 2), (240, 3), (420, 4)] {
+            c.reconcile(&cfg, start + after, true, &timeouts)
+                .await
+                .unwrap();
+            let l = &c.store.all().unwrap()[0];
+            assert_eq!(l.phase, "booted");
+            assert_eq!(l.issue.as_deref(), Some("guest_booting"));
+            assert_eq!((&l.failure, l.image_verified_at), (&None, None));
+            assert!(remote.lock().unwrap().runner.is_none());
+            assert_eq!(sent("/exec"), checks, "after {after} s");
+        }
+
+        remote.lock().unwrap().preflight_exit = exit;
+        let last = if exit == 124 { 480 } else { 470 };
+        c.reconcile(&cfg, start + last, true, &timeouts)
+            .await
+            .unwrap();
+        let l = &c.store.all().unwrap()[0];
+        assert_eq!((l.phase.as_str(), l.failure.as_deref()), (phase, failure));
+        assert_eq!(l.vm_id, booting.vm_id);
+        assert_eq!(sent("/v1/vms"), 1);
         server.abort();
     }
 }

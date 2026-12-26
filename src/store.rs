@@ -102,6 +102,9 @@ pub struct Lease {
     /// The next ensure call should send `retry: true`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_retry_requested: bool,
+    /// When to repeat an image check that ran out of time in the guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_check_retry_at: Option<i64>,
     /// Completed image pull/policy wait duration for this lease, once verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pull_seconds: Option<u64>,
@@ -957,6 +960,7 @@ impl Store {
             failed_at: None,
             running_since: None,
             image_verified_at: None,
+            image_check_retry_at: None,
             phase_changed_at: Some(chrono::Utc::now().timestamp()),
             finished_at: None,
             profile: profile.clone(),

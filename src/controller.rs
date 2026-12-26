@@ -1,8 +1,8 @@
 use crate::{
     config::Config,
     ports::{
-        Backend, FailureKind, ImageCall, ImageCreateFailure, ProviderFailure, RemoteFailure,
-        Session, Unprovisioned, Vm,
+        Backend, FailureKind, ImageCall, ImageCheckUnfinished, ImageCreateFailure, ProviderFailure,
+        RemoteFailure, Session, Unprovisioned, Vm,
     },
     store::{JobResult, Lease, Store, Work},
 };
@@ -1329,34 +1329,24 @@ impl<B: Backend> Controller<B> {
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("VM missing before registration"))?;
                 verify_vm(l, &vm, now)?;
-                // Probe across ticks instead of blocking the whole fleet on a
-                // slow guest boot. The persisted lifetime anchors this deadline
-                // across controller restarts, so failures cannot extend it.
-                let readiness = self.backend.ready(l).await;
-                if !matches!(readiness, Ok(true)) {
-                    let budget = match l.profile.os {
-                        crate::config::GuestOs::Macos => 480,
-                        crate::config::GuestOs::Windows => 600,
-                        crate::config::GuestOs::Linux => boot_timeout.map_or(120, NonZeroU32::get),
-                    };
-                    let created_at = l.claimed_at.unwrap_or(
-                        l.deadline.context("missing VM deadline")?
-                            - i64::from(l.profile.lifetime_secs),
-                    );
-                    if now >= created_at + i64::from(budget) {
-                        return Err(Unprovisioned::BootTimeout.into());
+                match self.backend.ready(l).await {
+                    Ok(true) => {}
+                    Ok(false) => return keep_booting(l, now, boot_timeout, "guest_booting"),
+                    Err(_) => {
+                        return keep_booting(l, now, boot_timeout, "guest_readiness_unavailable");
                     }
-                    l.issue = Some(
-                        if readiness.is_err() {
-                            "guest_readiness_unavailable"
-                        } else {
-                            "guest_booting"
-                        }
-                        .into(),
-                    );
-                    return Ok(());
                 }
-                self.backend.preflight(l).await?;
+                if l.image_check_retry_at.is_some_and(|at| now < at) {
+                    return keep_booting(l, now, boot_timeout, "guest_booting");
+                }
+                match self.backend.preflight(l).await {
+                    Err(error) if error.is::<ImageCheckUnfinished>() => {
+                        let now = now + started.elapsed().as_secs() as i64;
+                        l.image_check_retry_at = Some(now + IMAGE_CHECK_PAUSE_SECS);
+                        return keep_booting(l, now, boot_timeout, "guest_booting");
+                    }
+                    checked => checked?,
+                }
                 if l.profile.egress_https.is_some() {
                     let report = match self.backend.egress(l).await {
                         Ok(report) => report,
@@ -1379,6 +1369,7 @@ impl<B: Backend> Controller<B> {
                     l.egress = Some(report);
                 }
                 l.image_verified_at = Some(now + started.elapsed().as_secs() as i64);
+                l.image_check_retry_at = None;
                 if let Some(host) = &l.host {
                     let _ = self.store.clear_host_circuit(&host.id);
                 }
@@ -1724,6 +1715,34 @@ impl<B: Backend> Controller<B> {
         // Retain snapshots and outcomes for CLI/API consumers; never persist JIT credentials.
         Ok(())
     }
+}
+
+/// An image check holds up every other lease for as long as it runs, so leave
+/// them this much time before repeating one that ran out of time.
+const IMAGE_CHECK_PAUSE_SECS: i64 = 30;
+
+/// Leave a guest that is not ready yet to a later tick instead of blocking the
+/// whole fleet on it, until its boot budget is spent. The persisted lifetime
+/// anchors that budget across controller restarts, so failures cannot extend it.
+fn keep_booting(
+    l: &mut Lease,
+    now: i64,
+    linux_budget: Option<NonZeroU32>,
+    issue: &str,
+) -> Result<()> {
+    let budget = match l.profile.os {
+        crate::config::GuestOs::Macos => 480,
+        crate::config::GuestOs::Windows => 600,
+        crate::config::GuestOs::Linux => linux_budget.map_or(120, NonZeroU32::get),
+    };
+    let created_at = l
+        .claimed_at
+        .unwrap_or(l.deadline.context("missing VM deadline")? - i64::from(l.profile.lifetime_secs));
+    if now >= created_at + i64::from(budget) {
+        return Err(Unprovisioned::BootTimeout.into());
+    }
+    l.issue = Some(issue.into());
+    Ok(())
 }
 
 fn verify_vm_identity(l: &Lease, vm: &Vm) -> Result<()> {

@@ -1,4 +1,5 @@
 use crate::{
+    client::NO_EXIT_CODE,
     config::{Architecture, Config, GuestOs, Host, HostBackend, Profile},
     store::{JobResult, Lease},
 };
@@ -99,7 +100,8 @@ impl std::error::Error for ProviderFailure {}
 pub enum Unprovisioned {
     /// The guest booted and its image is not what the profile describes.
     ImageCheck,
-    /// The guest did not become reachable within its boot budget.
+    /// The guest did not become ready, or did not finish the image check,
+    /// within its boot budget.
     BootTimeout,
     EgressCheck,
 }
@@ -113,6 +115,17 @@ impl std::fmt::Display for Unprovisioned {
     }
 }
 impl std::error::Error for Unprovisioned {}
+
+/// The guest ran out of time for the image check, as a guest under heavy disk
+/// load does. It says nothing about the image, so the check can be repeated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageCheckUnfinished;
+impl std::fmt::Display for ImageCheckUnfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("guest image check ran out of time")
+    }
+}
+impl std::error::Error for ImageCheckUnfinished {}
 
 pub fn definitely_not_applied(error: &anyhow::Error) -> bool {
     error
@@ -1551,8 +1564,10 @@ impl Backend for HttpBackend {
                 "FLEET_OS": os, "FLEET_ARCH": arch },
             "connect_timeout_secs": 5, "timeout_secs": 15
         })), false).await?.context("empty preflight response")?;
-        if output.exit_code != 0 {
-            return Err(Unprovisioned::ImageCheck.into());
+        match output.exit_code {
+            0 => {}
+            NO_EXIT_CODE => return Err(ImageCheckUnfinished.into()),
+            _ => return Err(Unprovisioned::ImageCheck.into()),
         }
         if l.profile.sandbox {
             return Ok(());

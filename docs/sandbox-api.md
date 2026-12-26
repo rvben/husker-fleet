@@ -384,7 +384,7 @@ A failed sandbox carries a `failure` code:
 | `create_rejected` | The host refused to create the guest, for example a network mode it does not offer. |
 | `image_check_failed` | The guest booted, but its image lacks the marker, the user or a required program. |
 | `egress_unverified` | The worker could not confirm the requested live IPv4 and TCP policy for this VM. Check the worker version and firewall rules. |
-| `boot_timed_out` | The guest did not become ready in time. |
+| `boot_timed_out` | The guest did not become ready, or did not finish the image check, in time. |
 | `image_digest_mismatch` | The pulled boot bundle did not match its pinned digest or file digests. |
 | `image_manifest_invalid` | The boot bundle manifest was missing, malformed or an unsupported schema. |
 | `image_trust_denied` | The worker trust policy rejected the image or policy is unavailable. |

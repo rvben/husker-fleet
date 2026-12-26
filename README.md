@@ -367,7 +367,7 @@ On a Windows worker, place `hyperv-worker.ps1`, `powershell-broker.ps1` and `gue
 
 Existing compatible images keep the guest marker path `/etc/runner-fleet-image`. Environment variable names for worker credentials are configurable. The sandbox client defaults to `FLEET_API_URL` and `FLEET_API_TOKEN`. It accepts HTTPS endpoints and loopback HTTP.
 
-A guest has 120 seconds to become ready on Linux, 480 seconds on macOS, and 600 seconds on Windows. Set `--linux-boot-timeout HOST=SECONDS` on `run` or `tick` if a worker needs a different Linux boot window. Repeat the flag for additional hosts. The window is measured from the start of the VM lifetime and cannot extend the guest lifetime.
+A guest has 120 seconds to become ready on Linux, 480 seconds on macOS, and 600 seconds on Windows. Set `--linux-boot-timeout HOST=SECONDS` on `run` or `tick` if a worker needs a different Linux boot window. Repeat the flag for additional hosts. The window is measured from the start of the VM lifetime and cannot extend the guest lifetime. A guest that is too slow to finish the image check is checked again within the same window; a guest whose image fails the check is rejected at once.
 
 ## Development
 
