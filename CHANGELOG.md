@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.5](https://github.com/rvben/husker-fleet/compare/v0.1.4...v0.1.5) - 2026-12-26
+
+### Fixed
+
+- **controller**: repeat an image check that ran out of time ([c3f679d](https://github.com/rvben/husker-fleet/commit/c3f679de5b0f41a35ce8e1ccbb06de572a3b1258))
+
 ## [0.1.4](https://github.com/rvben/husker-fleet/compare/v0.1.3...v0.1.4) - 2026-12-26
 
 ### Fixed
