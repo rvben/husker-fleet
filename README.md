@@ -1,6 +1,6 @@
 # Husker Fleet
 
-Husker Fleet schedules disposable virtual machines across a pool of workers. Use it to run a command in a fresh Linux guest, lease a sandbox over HTTP, or give a CI job a single-use runner. All three workloads share the same host limits for slots, CPUs and memory. [Husker](https://github.com/rvben/husker) provides the Linux and macOS VM runtime.
+Husker Fleet schedules disposable virtual machines across a pool of workers. Use it to run a command in a fresh Linux guest, lease a sandbox over HTTP, or give a CI job a single-use runner. All three workloads share the same host limits for slots, CPUs, memory and optional disk reservations. [Husker](https://github.com/rvben/husker) provides the Linux and macOS VM runtime.
 
 A controller on Linux or macOS keeps the queue in SQLite. An inventory describes what each host can run and which images each workload can use. The controller places queued work when capacity becomes available, records the outcome and cleans up the guest. Husker enforces a hard expiry on each guest. The Hyper-V companion uses an independent scheduled expiry task.
 
@@ -80,6 +80,28 @@ An empty history means Fleet has no recorded attempts for this request.
 The history shows worker exclusions, budget limits, fallback profiles and
 queue precedence when another reservation takes a slot. Image verification
 happens during guest preflight. Older leases may lack that observation.
+
+### Disk placement
+
+Declare `disk_mib` on a worker for the space available to Fleet guests and
+on a Linux or macOS profile for the writable space each copy needs. Leave
+room for the OS, image copies and workloads outside this budget. A profile
+without a disk declaration reserves no disk and cannot match a disk request.
+A declared profile requires at least one host with sufficient disk, CPU and
+memory together. The scheduler accounts for the full selected profile until
+cleanup finishes. Guest preflight checks available space on `/`. The budget
+does not resize an image or impose a filesystem quota.
+
+For a shared worker also set `disk_report = "/run/fleet/worker.json"` on
+the host. Supply an atomically replaced, controller-local file containing
+`{"captured_at": 1767225600, "available_mib": 8192}` from a trusted collector.
+Use the actual capture time in Unix seconds and usable space after subtracting
+the worker's safety margin. Missing, invalid, future or older-than-120-second
+observations block disk requests with `disk_unknown`. The smaller of the
+observation and static budget applies, with all active reservations charged
+conservatively. `capacity --json` exposes the configured limit, effective
+`disk_budget_mib` and reserved amount. See [sandbox matching](docs/sandbox-api.md)
+for CLI and API examples.
 
 Workers can carry `labels` and hard `taints`; profiles choose workers with
 `host_selector` and `tolerations`. A profile with `spread = true` prefers a

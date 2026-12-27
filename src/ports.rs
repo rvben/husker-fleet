@@ -623,6 +623,8 @@ impl HttpBackend {
             slots: input.slots.get(),
             cpus: input.cpus.get(),
             memory_mib: input.memory_mib.get(),
+            disk_mib: None,
+            disk_report: None,
             backend,
             architecture,
             linux_vmm: Default::default(),
@@ -1540,7 +1542,7 @@ impl Backend for HttpBackend {
             (GuestOs::Windows, Architecture::X64) => ("Windows", "AMD64"),
             _ => anyhow::bail!("unsupported guest platform"),
         };
-        let preflight = if l.profile.standalone() {
+        let mut preflight = if l.profile.standalone() {
             let mut script =
                 format!("{PREFLIGHT}\ntest -x /usr/sbin/runuser\ntest -x /usr/bin/env");
             if !l.profile.packages.is_empty() {
@@ -1557,6 +1559,19 @@ impl Backend for HttpBackend {
             };
             format!("{PREFLIGHT}\n{GITHUB_PREFLIGHT}\n{platform}")
         };
+        if let Some(mib) = l.profile.disk_mib
+            && l.profile.os != GuestOs::Windows
+        {
+            // The profile reserves space on the worker. Check the image also
+            // has that much writable space on the guest root filesystem.
+            preflight.push_str(&format!(
+                r#"
+free=$(df -Pk / | awk 'NR==2 {{print $4}}')
+test "$free" -ge {}
+"#,
+                u64::from(mib) * 1024
+            ));
+        }
         let output: Output = self.husker(l, Method::POST, "/exec", Some(json!({
             "command": if l.profile.os == GuestOs::Windows { "fleet-windows-preflight" } else { "/bin/sh" },
             "args": if l.profile.os == GuestOs::Windows { Vec::<String>::new() } else { vec!["-eu".into(), "-c".into(), preflight] },

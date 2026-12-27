@@ -262,20 +262,34 @@ like this to `POST /v1/sandboxes`.
     "architecture": "x64",
     "cpus": 1,
     "memory_mib": 1024,
+    "disk_mib": 4096,
     "capabilities": ["rust"]
   }
 }
 ```
 
-Supply at least one requirement. OS and architecture are exact, CPUs and memory
+Supply at least one requirement. OS and architecture are exact, CPUs, memory and disk
 are positive minimums, and every requested capability must be present. The CLI
-accepts `--arch x64` or `--arch arm64`, `--memory 1024` or `--memory 1G`, and
+accepts `--arch x64` or `--arch arm64`, `--memory 1024` or `--memory 1G`,
+`--disk 4096` or `--disk 4G`, and
 repeatable `--capability` flags. Operators declare features such as
 `capabilities = ["rust"]` on a sandbox profile after verifying the image.
 These declarations do not install software or grant permissions.
 
+Both `sandbox create` and `sandbox run` take a profile or the same set of
+requirements. A missing disk declaration cannot satisfy a disk minimum.
+Use repeated `--push LOCAL:/absolute/guest/path` arguments with `run` for
+individual files. Uploads run after directory sync and before the command.
+The parent directory must exist and support writes by the guest user.
+
+```sh
+husker-fleet sandbox run --os linux --arch x64 --cpus 2 --memory 1G --disk 4G \
+  --push ./input:/home/runner/input --pull /home/runner/output:./output \
+  -- /bin/cp /home/runner/input /home/runner/output
+```
+
 Fleet prefers a claimable standby, then a profile that fits, then a queued
-profile. Ties favor less memory, fewer CPUs and finally the first profile ID in
+profile. Ties favor less memory, fewer CPUs, smaller disk reservations and finally the first profile ID in
 lexical order. While queued, the same lease can switch to another approved
 offline profile matching all requirements if its initial choice cannot run.
 Read the profile on the ready lease for the actual selection. A named profile

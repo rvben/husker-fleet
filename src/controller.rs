@@ -71,6 +71,7 @@ struct HostUsage {
     slots: usize,
     cpus: u64,
     mem: u64,
+    disk: u64,
     macos: usize,
 }
 
@@ -78,6 +79,7 @@ impl HostUsage {
     fn add(&mut self, p: &crate::config::Profile) {
         self.slots += 1;
         self.cpus += u64::from(p.cpus);
+        self.disk += u64::from(p.disk_mib.unwrap_or_default());
         self.mem += u64::from(p.memory_mib);
         if p.os == crate::config::GuestOs::Macos {
             self.macos += 1;
@@ -86,6 +88,9 @@ impl HostUsage {
     fn remove(&mut self, p: &crate::config::Profile) {
         self.slots = self.slots.saturating_sub(1);
         self.cpus = self.cpus.saturating_sub(u64::from(p.cpus));
+        self.disk = self
+            .disk
+            .saturating_sub(u64::from(p.disk_mib.unwrap_or_default()));
         self.mem = self.mem.saturating_sub(u64::from(p.memory_mib));
         if p.os == crate::config::GuestOs::Macos {
             self.macos = self.macos.saturating_sub(1);
@@ -94,6 +99,7 @@ impl HostUsage {
     fn fits(&self, h: &crate::config::Host, p: &crate::config::Profile) -> bool {
         self.slots < h.slots as usize
             && self.cpus + u64::from(p.cpus) <= u64::from(h.cpus)
+            && h.disk_fits(self.disk, p)
             && self.mem + u64::from(p.memory_mib) <= u64::from(h.memory_mib)
             && (p.os != crate::config::GuestOs::Macos || self.macos < 2)
     }
@@ -263,6 +269,31 @@ impl<B: Backend> Controller<B> {
                 // VM lifetime starts immediately before create, not before ensure.
                 current = now + started.elapsed().as_secs() as i64;
             }
+            // A reservation can outlive a disk observation during image downloads
+            // or controller downtime. Recheck the current host before the create.
+            if l.phase == "reserved" && l.profile.disk_mib.is_some() {
+                let id = &l.host.as_ref().context("missing reserved worker")?.id;
+                let held: u64 = self
+                    .store
+                    .all()?
+                    .iter()
+                    .filter(|other| {
+                        !other.terminal()
+                            && other.id != l.id
+                            && other.host.as_ref().is_some_and(|h| &h.id == id)
+                    })
+                    .filter_map(|other| other.profile.disk_mib.map(u64::from))
+                    .sum();
+                if !config
+                    .hosts
+                    .iter()
+                    .any(|h| &h.id == id && h.disk_fits(held, &l.profile))
+                {
+                    Self::requeue(&mut l, "worker_disk_pressure");
+                    self.store.save(&l)?;
+                    continue;
+                }
+            }
             let phase_before = l.phase.clone();
             let boot_timeout = l
                 .host
@@ -398,14 +429,14 @@ impl<B: Backend> Controller<B> {
         Ok(())
     }
 
-    fn requeue_for_memory(lease: &mut Lease) {
+    fn requeue(lease: &mut Lease, reason: &str) {
         lease.phase = "queued".into();
         lease.host = None;
         lease.reserved_at = None;
         lease.placement.clear();
         lease.deadline = None;
         lease.create_uncertain = false;
-        lease.issue = Some("worker_memory_pressure".into());
+        lease.issue = Some(reason.into());
     }
 
     /// Keep up to `profile.warm_pool` matching standby guests ready for
@@ -612,32 +643,7 @@ impl<B: Backend> Controller<B> {
         // warm cleanups finish (excluding stuck/uncertain/overdue cleanups).
         // Also track a virtual reservation for already-accounted blocked demand
         // so two queued jobs don't double-count the same freeing slot.
-        #[derive(Default, Clone, Copy)]
-        struct Usage {
-            slots: usize,
-            cpus: u64,
-            mem: u64,
-            macos: usize,
-        }
-        impl Usage {
-            fn add_profile(&mut self, p: &crate::config::Profile) {
-                self.slots += 1;
-                self.cpus += u64::from(p.cpus);
-                self.mem += u64::from(p.memory_mib);
-                if p.os == crate::config::GuestOs::Macos {
-                    self.macos += 1;
-                }
-            }
-            fn sub_profile(&mut self, p: &crate::config::Profile) {
-                self.slots = self.slots.saturating_sub(1);
-                self.cpus = self.cpus.saturating_sub(u64::from(p.cpus));
-                self.mem = self.mem.saturating_sub(u64::from(p.memory_mib));
-                if p.os == crate::config::GuestOs::Macos {
-                    self.macos = self.macos.saturating_sub(1);
-                }
-            }
-        }
-        let mut projected: std::collections::HashMap<&str, Usage> =
+        let mut projected: std::collections::HashMap<&str, HostUsage> =
             std::collections::HashMap::new();
         for l in &leases {
             if l.terminal() {
@@ -662,18 +668,8 @@ impl<B: Backend> Controller<B> {
             if healthy_freeing_warm {
                 continue;
             }
-            projected
-                .entry(h.id.as_str())
-                .or_default()
-                .add_profile(&l.profile);
+            projected.entry(h.id.as_str()).or_default().add(&l.profile);
         }
-
-        let fits = |host: &crate::config::Host, u: Usage, p: &crate::config::Profile| -> bool {
-            u.slots < host.slots as usize
-                && u.cpus + u64::from(p.cpus) <= u64::from(host.cpus)
-                && u.mem + u64::from(p.memory_mib) <= u64::from(host.memory_mib)
-                && (p.os != crate::config::GuestOs::Macos || u.macos < 2)
-        };
 
         let mut preempted_ids = std::collections::HashSet::new();
         while !remaining.is_empty() {
@@ -719,12 +715,9 @@ impl<B: Backend> Controller<B> {
             // cleanups finish, reserve that projected capacity and do not kill more VMs.
             if let Some((host, profile)) = eligible_hosts.iter().find(|(h, profile)| {
                 let u = projected.get(h.id.as_str()).copied().unwrap_or_default();
-                fits(h, u, profile)
+                u.fits(h, profile)
             }) {
-                projected
-                    .entry(host.id.as_str())
-                    .or_default()
-                    .add_profile(profile);
+                projected.entry(host.id.as_str()).or_default().add(profile);
                 *active_by_owner
                     .entry(Store::queue_owner_key(demand).to_owned())
                     .or_default() += 1;
@@ -734,7 +727,7 @@ impl<B: Backend> Controller<B> {
             // Otherwise, find the eligible host where cancelling the smallest
             // set of idle warm VMs makes `demand` fit cleanly. Try deficit-weighted,
             // memory-first, and CPU-first orderings, pruning any redundant victims.
-            let mut best_plan: Option<(&crate::config::Host, Vec<&Lease>, Usage)> = None;
+            let mut best_plan: Option<(&crate::config::Host, Vec<&Lease>, HostUsage)> = None;
             for (host, profile) in eligible_hosts {
                 let u_base = projected.get(host.id.as_str()).copied().unwrap_or_default();
                 let base_candidates: Vec<&Lease> = leases
@@ -817,14 +810,14 @@ impl<B: Backend> Controller<B> {
                     let mut chosen: Vec<&Lease> = Vec::new();
                     for cand in candidates {
                         chosen.push(cand);
-                        u.sub_profile(&cand.profile);
-                        if fits(host, u, profile) {
+                        u.remove(&cand.profile);
+                        if u.fits(host, profile) {
                             // Prune any redundant victim whose resources aren't actually needed.
                             let mut idx = 0;
                             while idx < chosen.len() {
                                 let mut trial = u;
-                                trial.add_profile(&chosen[idx].profile);
-                                if fits(host, trial, profile) {
+                                trial.add(&chosen[idx].profile);
+                                if trial.fits(host, profile) {
                                     chosen.remove(idx);
                                     u = trial;
                                 } else {
@@ -835,7 +828,7 @@ impl<B: Backend> Controller<B> {
                                 .as_ref()
                                 .is_none_or(|(_, prev, _)| chosen.len() < prev.len());
                             if replace {
-                                u.add_profile(profile);
+                                u.add(profile);
                                 best_plan = Some((host, chosen, u));
                             }
                             break;
@@ -1265,7 +1258,7 @@ impl<B: Backend> Controller<B> {
                     .store
                     .worker_memory_blocked(&host, l.profile.memory_mib, now)?
                 {
-                    Self::requeue_for_memory(l);
+                    Self::requeue(l, "worker_memory_pressure");
                     return Ok(());
                 }
                 l.deadline = Some(now + i64::from(l.profile.lifetime_secs));
@@ -1290,7 +1283,7 @@ impl<B: Backend> Controller<B> {
                             .downcast_ref::<RemoteFailure>()
                             .is_some_and(|failure| failure.0 == FailureKind::HostMemoryPressure)
                         {
-                            Self::requeue_for_memory(l);
+                            Self::requeue(l, "worker_memory_pressure");
                             self.store.save_memory_refusal(
                                 l,
                                 &host,

@@ -149,6 +149,10 @@ fn windows_inventory_requires_hyperv_and_exclusive_platform_routing() {
         |c| c.hosts[0].backend = HostBackend::Firecracker,
         |c| c.hosts[0].architecture = Architecture::Arm64,
         |c| c.profiles[0].memory_mib = 2048,
+        |c| {
+            c.hosts[0].disk_mib = Some(8192);
+            c.profiles[0].disk_mib = Some(4096);
+        },
         |c| c.profiles[0].windows_image = Some("../image".into()),
         |c| c.profiles[0].macos_image = Some("other".into()),
         |c| c.profiles[0].rootfs = "/linux".into(),

@@ -104,7 +104,17 @@ pub enum Action {
     },
     /// Create an ephemeral sandbox, optionally sync a directory, run a command, pull artifacts, and destroy it.
     Run {
-        profile: String,
+        /// Approved profile, or omit to match an offline sandbox by requirements.
+        #[arg(
+            conflicts_with = "Requirements",
+            required_unless_present = "Requirements"
+        )]
+        profile: Option<String>,
+        #[command(flatten)]
+        requirements: Requirements,
+        /// Upload one local file as LOCAL:/absolute/guest/path. Repeat for more files.
+        #[arg(long)]
+        push: Vec<String>,
         /// Local directory to sync into the sandbox before running.
         #[arg(long)]
         sync: Option<String>,
@@ -344,7 +354,9 @@ enum ExecOutcome {
 }
 
 struct RunOptions {
-    profile: String,
+    profile: Option<String>,
+    requirements: Requirements,
+    push: Vec<String>,
     sync: Option<String>,
     dest: String,
     pull: Vec<String>,
@@ -1426,7 +1438,17 @@ impl Client {
         opts: RunOptions,
         sink: &mut OutputSink<'_>,
     ) -> Result<i32, Failure> {
-        // Validate all --pull specs and --sync directory up front before leasing any VM.
+        // Validate file names before acquiring a lease.
+        let mut uploads = Vec::new();
+        for spec in &opts.push {
+            let Some((local, remote)) = spec.rsplit_once(':') else {
+                return Err(Failure::local("invalid_request"));
+            };
+            if !remote.starts_with('/') || !Path::new(local).is_file() {
+                return Err(Failure::local("invalid_request"));
+            }
+            uploads.push((Path::new(local), remote));
+        }
         for spec in &opts.pull {
             let Some((remote_path, local_path)) = spec.split_once(':') else {
                 return Err(Failure::local("invalid_request"));
@@ -1451,7 +1473,14 @@ impl Client {
         // upload, exec, and pull under the single signal owner so
         // SIGINT/SIGTERM/SIGHUP stops any running command cleanly (even with
         // `--keep`) and releases non-kept sandboxes.
-        let (initial, _) = self.create_sandbox(&opts.profile, None, None).await?;
+        let (initial, _) = self
+            .create_target(
+                opts.profile.as_deref(),
+                opts.profile.is_none().then_some(opts.requirements),
+                None,
+                None,
+            )
+            .await?;
         let id = initial["id"]
             .as_str()
             .ok_or_else(|| Failure::local("unexpected_response"))?
@@ -1469,6 +1498,9 @@ impl Client {
                 if let Some(local_dir) = &opts.sync {
                     self.upload_dir(Path::new(local_dir), &id, &opts.dest)
                         .await?;
+                }
+                for (local, remote) in uploads {
+                    self.upload(local, &id, remote).await?;
                 }
                 Ok(None)
             };
@@ -1831,6 +1863,8 @@ impl Client {
             ),
             Action::Run {
                 profile,
+                requirements,
+                push,
                 sync,
                 dest,
                 pull,
@@ -1845,6 +1879,8 @@ impl Client {
                     .run_ephemeral(
                         RunOptions {
                             profile,
+                            requirements,
+                            push,
                             sync,
                             dest,
                             pull,
@@ -2174,6 +2210,21 @@ pub fn schema() -> Value {
         {"name": "path", "type": "string", "description": "Path in the sandbox"},
         {"name": "bytes", "type": "integer", "description": "Bytes copied"},
     ]);
+    let with_target = |extra: Value| {
+        let mut args = json!([
+                    {"name": "profile", "type": "string", "required": false, "description": "Approved profile. Omit for an offline sandbox matching one or more requirements."},
+                    {"name":"--os","type":"string","required":false,"description":"Guest OS (sandboxes support linux)"},
+                    {"name":"--arch","type":"string","required":false,"description":"x64 or arm64"},
+                    {"name":"--cpus","type":"integer","required":false,"description":"Minimum vCPUs"},
+                    {"name":"--memory","type":"string","required":false,"description":"Minimum MiB or size such as 2G"},
+                    {"name":"--disk","type":"string","required":false,"description":"Minimum writable disk in MiB or size such as 4G"},
+                    {"name":"--capability","type":"string","required":false,"repeatable":true,"description":"Required image feature"},
+        ]);
+        args.as_array_mut()
+            .expect("target arguments")
+            .extend_from_slice(extra.as_array().expect("option list"));
+        args
+    };
     json!({
         "clispec": "0.3",
         "name": "husker-fleet sandbox",
@@ -2190,23 +2241,17 @@ pub fn schema() -> Value {
                 "name": "create", "mutating": true, "effects": "remote_write", "cardinality": "single",
                 "description": "Lease a sandbox. Repeating a key returns the same sandbox, so a retry never leases a second one.",
                 "notes": "With --wait, exits 0 once state is ready and 125 with the sandbox printed when it ended first (read failure).",
-                "args": [
-                    {"name": "profile", "type": "string", "required": false, "description": "Approved profile. Omit for an offline sandbox matching one or more requirements."},
-                    {"name":"--os","type":"string","required":false,"description":"Guest OS (sandboxes support linux)"},
-                    {"name":"--arch","type":"string","required":false,"description":"x64 or arm64"},
-                    {"name":"--cpus","type":"integer","required":false,"description":"Minimum vCPUs"},
-                    {"name":"--memory","type":"string","required":false,"description":"Minimum MiB or size such as 2G"},
-                    {"name":"--capability","type":"string","required":false,"repeatable":true,"description":"Required image feature"},
+                "args": with_target(json!([
                     {"name": "--key", "type": "string", "required": false, "description": "Letters, digits, dash and underscore, at most 64; generated when omitted"},
                     {"name": "--wait", "type": "boolean", "required": false, "description": "Return once the sandbox is ready"},
                     {"name": "--wait-secs", "type": "integer", "required": false, "default": 120, "description": "How long --wait waits before failing with wait_timed_out"},
-                ],
+                ])),
                 "output_fields": sandbox,
                 "example": {"args": ["create", "agent-box", "--key", "task-1", "--wait"]},
             },
             {"name":"capacity","mutating":false,"effects":"read_only","cardinality":"list","description":"Allowed sandbox profiles and ledger availability estimates.","args":[],"output_fields":[
                 {"name":"profile","type":"string"},{"name":"os","type":"string"},{"name":"architecture","type":"string"},
-                {"name":"cpus","type":"integer"},{"name":"memory_mib","type":"integer"},{"name":"capabilities","type":"array"},
+                {"name":"cpus","type":"integer"},{"name":"memory_mib","type":"integer"},{"name":"disk_mib","type":"integer","nullable":true},{"name":"capabilities","type":"array"},
                 {"name":"network","type":"string"},{"name":"enforcement","type":"string"},{"name":"destinations","type":"array"},{"name":"packages","type":"array"},{"name":"lifetime_secs","type":"integer"},{"name":"renew_secs","type":"integer"},
                 {"name":"availability","type":"string","description":"warm, fits or queued"}
             ]},
@@ -2246,8 +2291,8 @@ pub fn schema() -> Value {
                 "name": "run", "mutating": true, "effects": "remote_write", "cardinality": "stream",
                 "description": "Create an ephemeral sandbox, optionally sync a local directory, execute a command streaming output, pull artifacts, and destroy the sandbox on exit.",
                 "notes": "Handles SIGINT (exit 130), SIGTERM (exit 143), and SIGHUP (exit 129): cancels any running guest command and destroys the sandbox unless --keep is passed.",
-                "args": [
-                    {"name": "profile", "type": "string", "required": true, "description": "A sandbox profile this client may lease"},
+                "args": with_target(json!([
+                    {"name":"--push","type":"string","required":false,"repeatable":true,"description":"Upload LOCAL:/absolute/guest/path before execution"},
                     {"name": "--sync", "type": "string", "required": false, "description": "Local directory to sync into the sandbox before running"},
                     {"name": "--dest", "type": "string", "required": false, "default": "/tmp/workspace", "description": "Destination path in the sandbox for --sync"},
                     {"name": "--pull", "type": "string", "required": false, "description": "Copy a remote file back after the command finishes, as /remote/path:local/path (repeatable)"},
@@ -2257,7 +2302,7 @@ pub fn schema() -> Value {
                     {"name": "--wait-secs", "type": "integer", "required": false, "default": 120, "description": "How long to wait for the sandbox to become ready"},
                     {"name": "--keep", "type": "boolean", "required": false, "description": "Keep the sandbox running instead of destroying it on exit"},
                     {"name": "command", "type": "string[]", "required": true, "description": "After --: an absolute program path and its arguments"},
-                ],
+                ])),
                 "example": {"args": ["run", "agent-box", "--sync", ".", "--", "/bin/sh", "-c", "ls -la"]},
             },
             {

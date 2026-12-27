@@ -69,6 +69,8 @@ fn two_host_config(profiles: Vec<Profile>) -> Config {
         slots,
         cpus: slots * 2,
         memory_mib: slots * 2048,
+        disk_mib: None,
+        disk_report: None,
         backend: Default::default(),
         architecture: Default::default(),
         linux_vmm: Default::default(),
@@ -2079,7 +2081,9 @@ async fn sandbox_run_and_mcp_clean_up_on_wait_api_error_ctrl_c_and_cancel() {
     let sync_code = client
         .run(
             Action::Run {
-                profile: "box".into(),
+                profile: Some("box".into()),
+                requirements: Default::default(),
+                push: vec![],
                 sync: Some(file_path.to_string_lossy().into_owned()),
                 dest: "/tmp/work".into(),
                 pull: vec![],
@@ -2107,7 +2111,9 @@ async fn sandbox_run_and_mcp_clean_up_on_wait_api_error_ctrl_c_and_cancel() {
     let run_code = client
         .run(
             Action::Run {
-                profile: "box".into(),
+                profile: Some("box".into()),
+                requirements: Default::default(),
+                push: vec![],
                 sync: None,
                 dest: "/tmp/work".into(),
                 pull: vec![],
@@ -2157,7 +2163,9 @@ async fn sandbox_run_and_mcp_clean_up_on_wait_api_error_ctrl_c_and_cancel() {
     let keep_code = client
         .run(
             Action::Run {
-                profile: "box".into(),
+                profile: Some("box".into()),
+                requirements: Default::default(),
+                push: vec![],
                 sync: None,
                 dest: "/tmp/work".into(),
                 pull: vec![],
@@ -2601,7 +2609,9 @@ async fn mcp_cancel_and_eof_stop_guest_exec_and_sigterm_and_ui_cookie_hold() {
     let _ = client
         .run(
             Action::Run {
-                profile: "box".into(),
+                profile: Some("box".into()),
+                requirements: Default::default(),
+                push: vec![],
                 sync: None,
                 dest: "/tmp/work".into(),
                 pull: vec![],
@@ -6438,4 +6448,53 @@ async fn adaptive_pool_tracks_real_bursts_and_retires_idle_standby() {
     assert!(
         health::metrics(&idle).contains("runner_fleet_warm_pool_target{profile=\"adaptive\"} 0")
     );
+}
+
+#[tokio::test]
+async fn disk_report_caps_reservations_and_must_still_fit_before_create() {
+    let now = chrono::Utc::now().timestamp();
+    let mut profile = direct_profile("render", vec!["h1", "h2"], 0);
+    profile.disk_mib = Some(4096);
+    let mut cfg = two_host_config(vec![profile.clone()]);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("sample.json");
+    let sample = |stamp, amount| {
+        std::fs::write(
+            &path,
+            json!({"captured_at": stamp, "available_mib":amount}).to_string(),
+        )
+        .unwrap()
+    };
+    cfg.hosts[0].disk_mib = Some(4096);
+    cfg.hosts[0].disk_report = Some(path.clone());
+    let mut ctrl = Controller {
+        store: Store::memory().unwrap(),
+        backend: FakeBackend::default(),
+    };
+    ctrl.store
+        .submit(&profile, "clip", &["/bin/true".into()])
+        .unwrap();
+    for stamp in [now - 300, now + 300] {
+        sample(stamp, 4096);
+        ctrl.tick(&cfg, now).await.unwrap();
+        assert_eq!(
+            ctrl.store.all().unwrap()[0].placement["h1"].reason,
+            "disk_unknown"
+        );
+    }
+    sample(now, 4096);
+    ctrl.tick(&cfg, now).await.unwrap();
+    assert_eq!(ctrl.store.all().unwrap()[0].phase, "reserved");
+    sample(now, 4095);
+    ctrl.tick(&cfg, now).await.unwrap();
+    assert!(ctrl.backend.vms.lock().unwrap().is_empty());
+    assert_eq!(
+        ctrl.store.all().unwrap()[0].placement["h1"].reason,
+        "insufficient_disk"
+    );
+    cfg.hosts[1].disk_mib = Some(4096);
+    ctrl.tick(&cfg, now).await.unwrap();
+    assert_eq!(ctrl.store.all().unwrap()[0].host.as_ref().unwrap().id, "h2");
+    ctrl.tick(&cfg, now).await.unwrap();
+    assert_eq!(ctrl.backend.vms.lock().unwrap().len(), 1);
 }

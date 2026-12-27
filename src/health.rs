@@ -67,6 +67,9 @@ pub struct Capacity {
     pub memory_mib_used: u64,
     pub memory_mib_total: u32,
     #[serde(default)]
+    pub disk_mib_reserved: u64,
+    pub disk_mib_budget: Option<u32>,
+    #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub taints: Vec<crate::config::Taint>,
@@ -392,6 +395,11 @@ fn build_report(store: &Store, now: i64) -> Result<Report> {
                 cpus_total: host.cpus,
                 memory_mib_used: held.iter().map(|l| u64::from(l.profile.memory_mib)).sum(),
                 memory_mib_total: host.memory_mib,
+                disk_mib_reserved: held
+                    .iter()
+                    .filter_map(|l| l.profile.disk_mib.map(u64::from))
+                    .sum(),
+                disk_mib_budget: host.disk_budget(),
                 labels: host.labels.clone(),
                 taints: host.taints.clone(),
                 conditions: crate::conditions::host_conditions(
@@ -596,6 +604,10 @@ pub fn metrics(report: &Report) -> String {
                 "runner_fleet_host_memory_mib_budget",
                 u64::from(host.memory_mib_total),
             ),
+            (
+                "runner_fleet_host_disk_mib_reserved",
+                host.disk_mib_reserved,
+            ),
             ("runner_fleet_host_drained", u64::from(host.drained)),
             ("runner_fleet_host_quarantined", u64::from(host.quarantined)),
             (
@@ -612,6 +624,13 @@ pub fn metrics(report: &Report) -> String {
             ),
         ] {
             add(name, "gauge", format!("{name}{{{labels}}} {value}"));
+        }
+        if let Some(budget) = host.disk_mib_budget {
+            add(
+                "runner_fleet_host_disk_mib_budget",
+                "gauge",
+                format!("runner_fleet_host_disk_mib_budget{{{labels}}} {budget}"),
+            );
         }
     }
     for image in &report.images {

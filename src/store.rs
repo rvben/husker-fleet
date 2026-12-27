@@ -681,7 +681,8 @@ impl Store {
                         }
                         let (availability, _) =
                             placement::availability(&tx, config, &active, p, now)?;
-                        candidates.push(((availability, p.memory_mib, p.cpus, &p.id), p));
+                        candidates
+                            .push(((availability, p.memory_mib, p.cpus, p.disk_mib, &p.id), p));
                     }
                 }
                 let Some((_, p)) = candidates.into_iter().min_by_key(|(rank, _)| *rank) else {

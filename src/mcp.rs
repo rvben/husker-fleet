@@ -36,6 +36,7 @@ pub fn tool_definitions() -> Value {
                             "architecture":{"type":"string","enum":["x64","arm64"]},
                             "cpus":{"type":"integer","minimum":1},
                             "memory_mib":{"type":"integer","minimum":1},
+                            "disk_mib":{"type":"integer","minimum":1},
                             "capabilities":{"type":"array","items":{"type":"string"},"uniqueItems":true,"maxItems":32}
                         }},
                     "key": { "type": "string", "description": "Optional idempotency key (alphanumeric, dash, underscore)" },

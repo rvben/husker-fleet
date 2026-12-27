@@ -2672,11 +2672,13 @@ async fn capability_discovery_is_scoped_and_create_enforces_requirements() {
 #[tokio::test]
 async fn requirements_choose_approved_offline_images_through_cli_and_mcp() {
     let mut f = fixture().await;
+    f.cfg.hosts[0].disk_mib = Some(8192);
     for p in &mut f.cfg.profiles {
         if p.sandbox && p.id != "agent-box" {
             p.capabilities = vec!["docker".into(), "rust".into()];
             if p.id == "agent-box-brief" {
                 p.memory_mib = 1024;
+                p.disk_mib = Some(4096);
             } else if p.id == "agent-box-renewed" {
                 p.memory_mib = 2048;
             }
@@ -2701,6 +2703,8 @@ async fn requirements_choose_approved_offline_images_through_cli_and_mcp() {
         "linux",
         "--arch",
         "x64",
+        "--disk",
+        "4G",
         "--cpus",
         "1",
         "--capability",
@@ -2730,6 +2734,9 @@ async fn requirements_choose_approved_offline_images_through_cli_and_mcp() {
     );
     for invalid in [
         vec!["create"],
+        vec!["create", "--disk", "0"],
+        vec!["create", "--disk", "4294967295G"],
+        vec!["run", "agent-box", "--disk", "2G", "--", "/bin/true"],
         vec!["create", "agent-box", "--cpus", "1"],
         vec!["create", "--memory", "4294967295G"],
     ] {
@@ -2740,7 +2747,7 @@ async fn requirements_choose_approved_offline_images_through_cli_and_mcp() {
         ("sandbox_capacity", json!({})),
         (
             "sandbox_create",
-            json!({"requirements":{"os":"linux","architecture":"x64","cpus":1,"capabilities":["docker","rust"]},"key":"cli","wait":false}),
+            json!({"requirements":{"os":"linux","architecture":"x64","cpus":1,"disk_mib":4096,"capabilities":["docker","rust"]},"key":"cli","wait":false}),
         ),
     ] {
         let result=husker_fleet::mcp::handle_request(&client,&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}})).await.unwrap();

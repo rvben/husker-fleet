@@ -618,3 +618,59 @@ fn controller_lock_fences_concurrent_controllers_in_the_same_state() {
     drop(lock);
     let _again = Store::controller_lock(&state).unwrap();
 }
+
+#[test]
+fn disk_requirements_and_reservations_follow_the_whole_profile() {
+    let mut config = example();
+    let mut profile = sandbox_profile(&mut config);
+    let agent = client(vec!["linux-smoke"], 4);
+    let mut store = Store::memory().unwrap();
+    let request = |size| {
+        serde_json::from_value(json!({
+            "os":"linux", "architecture":"x64", "cpus":1, "memory_mib":512, "disk_mib":size
+        }))
+        .unwrap()
+    };
+    assert!(
+        store
+            .sandbox_matching(&config, &agent, "unknown", request(1))
+            .is_err()
+    );
+    config.hosts.truncate(1);
+    let mut host = serde_json::to_value(&config.hosts[0]).unwrap();
+    host["disk_mib"] = json!(4096);
+    host["slots"] = json!(4);
+    host["cpus"] = json!(8);
+    host["memory_mib"] = json!(8192);
+    config.hosts[0] = serde_json::from_value(host).unwrap();
+    profile.memory_mib = 1024;
+    profile.cpus = 2;
+    let mut p = serde_json::to_value(&profile).unwrap();
+    p["disk_mib"] = json!(4096);
+    config.profiles = vec![serde_json::from_value(p).unwrap()];
+    assert!(
+        store
+            .sandbox_matching(&config, &agent, "large", request(4097))
+            .is_err()
+    );
+    assert!(
+        store
+            .sandbox_matching(&config, &agent, "zero", request(0))
+            .is_err()
+    );
+    let first = store
+        .sandbox_matching(&config, &agent, "first", request(1))
+        .unwrap();
+    let second = store
+        .sandbox_matching(&config, &agent, "second", request(4096))
+        .unwrap();
+    store.admit(&config, NOW).unwrap();
+    let rows = store.all().unwrap();
+    assert_eq!(rows.iter().filter(|l| l.phase == "reserved").count(), 1);
+    let waiting = rows.iter().find(|l| l.phase == "queued").unwrap();
+    assert!(waiting.id == first.id || waiting.id == second.id);
+    assert_eq!(waiting.placement["linux-pilot"].reason, "insufficient_disk");
+    let summary = store.capacity(&config, None, NOW).unwrap();
+    assert_eq!(summary["hosts"][0]["used"]["disk_mib"], 4096);
+    assert_eq!(summary["profiles"][0]["disk_mib"], 4096);
+}

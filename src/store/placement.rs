@@ -20,6 +20,10 @@ pub struct Requirements {
     /// Minimum memory in MiB or with M/G suffix.
     #[arg(long = "memory", value_parser = memory)]
     pub memory_mib: Option<u32>,
+    /// Minimum writable guest disk space in MiB or with M/G suffix.
+    #[arg(long = "disk", value_parser = memory)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u32>,
     /// Required image feature. Repeat for multiple features.
     #[arg(long = "capability")]
     pub capabilities: Vec<String>,
@@ -42,6 +46,7 @@ impl Requirements {
         self != &Self::default()
             && self.cpus != Some(0)
             && self.memory_mib != Some(0)
+            && self.disk_mib != Some(0)
             && valid_capabilities(&self.capabilities)
     }
 
@@ -51,6 +56,7 @@ impl Requirements {
             && p.public_egress_deny.is_none()
             && self.os.is_none_or(|os| p.os == os)
             && self.architecture.is_none_or(|a| p.architecture == a)
+            && p.disk_mib >= self.disk_mib
             && self.cpus.is_none_or(|n| p.cpus >= n)
             && self.memory_mib.is_none_or(|n| p.memory_mib >= n)
             && self.capabilities.iter().all(|c| p.capabilities.contains(c))
@@ -120,6 +126,7 @@ pub(super) struct Usage {
     slots: u64,
     cpus: u64,
     memory_mib: u64,
+    disk_mib: u64,
     macos: u64,
 }
 
@@ -127,6 +134,7 @@ impl Usage {
     fn add(&mut self, p: &Profile) {
         self.slots += 1;
         self.cpus += u64::from(p.cpus);
+        self.disk_mib += u64::from(p.disk_mib.unwrap_or_default());
         self.memory_mib += u64::from(p.memory_mib);
         self.macos += u64::from(p.os == GuestOs::Macos);
     }
@@ -134,6 +142,7 @@ impl Usage {
     pub(super) fn fits(&self, h: &Host, p: &Profile) -> bool {
         self.slots < u64::from(h.slots)
             && self.cpus + u64::from(p.cpus) <= u64::from(h.cpus)
+            && h.disk_fits(self.disk_mib, p)
             && self.memory_mib + u64::from(p.memory_mib) <= u64::from(h.memory_mib)
             && (p.os != GuestOs::Macos || self.macos < 2)
     }
@@ -212,6 +221,8 @@ pub(super) fn evaluate<'a>(
             *reason
         } else if let Some(h) = host {
             let used = usage(leases, h);
+            let budget = h.disk_budget();
+            let disk = used.disk_mib + u64::from(p.disk_mib.unwrap_or_default());
             let cpu = used.cpus + u64::from(p.cpus);
             let mem = used.memory_mib + u64::from(p.memory_mib);
             if !p.compatible_with(h) {
@@ -236,6 +247,10 @@ pub(super) fn evaluate<'a>(
                 "insufficient_cpu"
             } else if mem > u64::from(h.memory_mib) {
                 "insufficient_memory"
+            } else if p.disk_mib.is_some() && budget.is_none() {
+                "disk_unknown"
+            } else if p.disk_mib.is_some() && budget.is_some_and(|n| disk > u64::from(n)) {
+                "insufficient_disk"
             } else if p.os == GuestOs::Macos && used.macos >= 2 {
                 "macos_limit"
             } else {
@@ -246,6 +261,11 @@ pub(super) fn evaluate<'a>(
                     (mem, u64::from(h.memory_mib)),
                 ]
                 .into_iter()
+                .chain(
+                    budget
+                        .filter(|&n| n > 0 && p.disk_mib.is_some())
+                        .map(|n| (disk, u64::from(n))),
+                )
                 .max_by(|a, b| reservation_cmp(*a, *b))
                 .expect("three resource fractions");
                 let conflicts = spread.map_or(0, |owner| {
@@ -473,7 +493,7 @@ impl Lease {
                 p.id != self.profile.id && client.profiles.contains(&p.id) && req.matches(p)
             })
             .collect();
-        alternatives.sort_by_key(|p| (p.memory_mib, p.cpus, &p.id));
+        alternatives.sort_by_key(|p| (p.memory_mib, p.cpus, p.disk_mib, &p.id));
         alternatives
     }
 }
@@ -593,7 +613,7 @@ impl Store {
                 let (availability, decisions) = availability(db, config, &leases, p, now)?;
                 let mut row = json!({
                     "profile": p.id, "os": p.os, "architecture": p.architecture,
-                    "cpus": p.cpus, "memory_mib": p.memory_mib, "capabilities": p.capabilities,
+                    "cpus": p.cpus, "memory_mib": p.memory_mib, "disk_mib": p.disk_mib, "capabilities": p.capabilities,
                     "lifetime_secs": p.lifetime_secs, "renew_secs": p.renew_secs,
                     "priority": p.priority, "spread": p.spread,
                     "availability": availability
@@ -627,7 +647,7 @@ impl Store {
                 let reachable = crate::health::fresh_reachability(store, &h.id, now)?;
                 hosts.push(json!({
                     "id": h.id, "architecture": h.architecture, "backend": h.backend,
-                    "slots": h.slots, "cpus": h.cpus, "memory_mib": h.memory_mib,
+                    "slots": h.slots, "cpus": h.cpus, "memory_mib": h.memory_mib, "disk_mib": h.disk_mib, "disk_budget_mib": h.disk_budget(),
                     "labels": h.labels, "taints": h.taints,
                     "used": usage(&leases,h), "drained": drained,
                     "quarantined": quarantined,

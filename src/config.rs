@@ -107,8 +107,14 @@ pub struct Host {
     pub slots: u32,
     pub cpus: u32,
     pub memory_mib: u32,
+    /// Worker disk budget or per-guest writable space reservation, in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u32>,
     #[serde(default)]
     pub backend: HostBackend,
+    /// Controller-local JSON observation for a shared worker filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_report: Option<std::path::PathBuf>,
     #[serde(default)]
     pub architecture: Architecture,
     /// Linux daemon request selector; its health API still reports firecracker.
@@ -236,6 +242,9 @@ pub struct Profile {
     pub initrd: Option<String>,
     pub cpus: u32,
     pub memory_mib: u32,
+    /// Worker disk budget or per-guest writable space reservation, in MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u32>,
     pub lifetime_secs: u32,
     #[serde(default)]
     pub labels: Vec<String>,
@@ -393,6 +402,35 @@ pub fn tolerates(profile: &Profile, taint: &Taint) -> bool {
 }
 
 impl Host {
+    /// An optional observation caps the static budget. Samples are conservative:
+    /// existing reservations count even if guests have already written some data.
+    pub fn disk_budget(&self) -> Option<u32> {
+        let limit = self.disk_mib?;
+        let Some(path) = &self.disk_report else {
+            return Some(limit);
+        };
+        #[derive(Deserialize)]
+        struct Sample {
+            captured_at: i64,
+            available_mib: u32,
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let sample: Sample = serde_json::from_slice(&bytes).ok()?;
+        let age = chrono::Utc::now()
+            .timestamp()
+            .checked_sub(sample.captured_at)?;
+        (0..=120)
+            .contains(&age)
+            .then_some(limit.min(sample.available_mib))
+    }
+
+    pub fn disk_fits(&self, reserved: u64, p: &Profile) -> bool {
+        p.disk_mib.is_none_or(|amount| {
+            self.disk_budget()
+                .is_some_and(|budget| reserved + u64::from(amount) <= u64::from(budget))
+        })
+    }
+
     pub fn labels_match(&self, selector: &BTreeMap<String, String>) -> bool {
         selector
             .iter()
@@ -537,6 +575,7 @@ impl Profile {
             && self.windows_image == other.windows_image
             && self.cpus == other.cpus
             && self.memory_mib == other.memory_mib
+            && self.disk_mib == other.disk_mib
             && self.lifetime_secs == other.lifetime_secs
             && self.runner_user == other.runner_user
             && self.image_marker == other.image_marker
@@ -819,7 +858,13 @@ impl Config {
                 "invalid or duplicate host ID"
             );
             ensure!(
-                h.slots > 0 && h.cpus > 0 && h.memory_mib > 0,
+                h.slots > 0
+                    && h.cpus > 0
+                    && h.memory_mib > 0
+                    && h.disk_mib != Some(0)
+                    && h.disk_report
+                        .as_ref()
+                        .is_none_or(|path| path.is_absolute() && h.disk_mib.is_some()),
                 "host budgets must be positive"
             );
             ensure!(
@@ -1085,14 +1130,23 @@ impl Config {
                 "unknown or incompatible profile host"
             );
             ensure!(
-                p.cpus > 0 && p.memory_mib >= 256 && (120..=86400).contains(&p.lifetime_secs),
+                p.os != GuestOs::Windows || p.disk_mib.is_none(),
+                "Windows guests cannot verify disk reservations"
+            );
+            ensure!(
+                p.cpus > 0
+                    && p.memory_mib >= 256
+                    && p.disk_mib != Some(0)
+                    && (120..=86400).contains(&p.lifetime_secs),
                 "invalid profile resources or lifetime"
             );
             ensure!(
-                p.hosts.iter().any(|id| self
-                    .hosts
+                p.hosts
                     .iter()
-                    .any(|h| h.id == *id && h.cpus >= p.cpus && h.memory_mib >= p.memory_mib)),
+                    .any(|id| self.hosts.iter().any(|h| h.id == *id
+                        && h.cpus >= p.cpus
+                        && h.memory_mib >= p.memory_mib
+                        && h.disk_mib >= p.disk_mib)),
                 "profile exceeds every host budget"
             );
             ensure!(
@@ -1100,6 +1154,7 @@ impl Config {
                     h.id == *id
                         && h.cpus >= p.cpus
                         && h.memory_mib >= p.memory_mib
+                        && h.disk_mib >= p.disk_mib
                         && h.labels_match(&p.host_selector)
                         && h.taints_tolerated(p)
                 })),
