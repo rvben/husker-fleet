@@ -115,6 +115,9 @@ pub enum Action {
         /// Upload one local file as LOCAL:/absolute/guest/path. Repeat for more files.
         #[arg(long)]
         push: Vec<String>,
+        /// Milliseconds to wait before each upload or download chunk on rate-limited workers.
+        #[arg(long, default_value_t = 0)]
+        transfer_delay_ms: u32,
         /// Local directory to sync into the sandbox before running.
         #[arg(long)]
         sync: Option<String>,
@@ -357,6 +360,7 @@ struct RunOptions {
     profile: Option<String>,
     requirements: Requirements,
     push: Vec<String>,
+    transfer_delay: Duration,
     sync: Option<String>,
     dest: String,
     pull: Vec<String>,
@@ -1176,7 +1180,13 @@ impl Client {
         }
     }
 
-    async fn upload(&self, local: &Path, id: &str, path: &str) -> Result<Value, Failure> {
+    async fn upload(
+        &self,
+        local: &Path,
+        id: &str,
+        path: &str,
+        delay: Duration,
+    ) -> Result<Value, Failure> {
         let unreadable = |_| Failure::local("local_file_unreadable");
         let mut file = std::fs::File::open(local).map_err(unreadable)?;
         let mode = file.metadata().map_err(unreadable)?.permissions().mode() & 0o7777;
@@ -1193,6 +1203,9 @@ impl Client {
             // An empty file is still created by its one, empty, write.
             if filled == 0 && sent > 0 {
                 break;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             self.call(
                 Method::POST,
@@ -1213,7 +1226,13 @@ impl Client {
         Ok(json!({"sandbox": id, "path": path, "bytes": sent}))
     }
 
-    async fn download(&self, id: &str, path: &str, local: &Path) -> Result<Value, Failure> {
+    async fn download(
+        &self,
+        id: &str,
+        path: &str,
+        local: &Path,
+        delay: Duration,
+    ) -> Result<Value, Failure> {
         let unwritable = |_| Failure::local("local_file_unwritable");
         let directory = match local.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -1224,6 +1243,9 @@ impl Client {
         let mut offset = 0u64;
         let mut expected = None;
         loop {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let content = self
                 .call(
                     Method::POST,
@@ -1257,7 +1279,13 @@ impl Client {
         Ok(json!({"sandbox": id, "path": path, "bytes": offset}))
     }
 
-    async fn upload_dir(&self, local: &Path, id: &str, remote_dir: &str) -> Result<Value, Failure> {
+    async fn upload_dir(
+        &self,
+        local: &Path,
+        id: &str,
+        remote_dir: &str,
+        delay: Duration,
+    ) -> Result<Value, Failure> {
         let archive =
             tempfile::NamedTempFile::new().map_err(|_| Failure::local("local_file_unwritable"))?;
         let status = tokio::process::Command::new("tar")
@@ -1278,7 +1306,7 @@ impl Client {
             return Err(Failure::local("local_file_unreadable"));
         }
         let remote_tmp = format!("/tmp/.hf-sync-{}.tar.gz", uuid::Uuid::new_v4().simple());
-        let uploaded = self.upload(archive.path(), id, &remote_tmp).await?;
+        let uploaded = self.upload(archive.path(), id, &remote_tmp, delay).await?;
         let mut sink_out = Vec::new();
         let mut sink_err = Vec::new();
         let mut sink = OutputSink::Direct {
@@ -1379,7 +1407,9 @@ impl Client {
         }
         let archive =
             tempfile::NamedTempFile::new().map_err(|_| Failure::local("local_file_unwritable"))?;
-        let downloaded = self.download(id, &remote_tmp, archive.path()).await;
+        let downloaded = self
+            .download(id, &remote_tmp, archive.path(), Duration::ZERO)
+            .await;
         let _ = self
             .exec_with_cancel(
                 id,
@@ -1496,11 +1526,11 @@ impl Client {
                     return Ok(Some(code));
                 }
                 if let Some(local_dir) = &opts.sync {
-                    self.upload_dir(Path::new(local_dir), &id, &opts.dest)
+                    self.upload_dir(Path::new(local_dir), &id, &opts.dest, opts.transfer_delay)
                         .await?;
                 }
                 for (local, remote) in uploads {
-                    self.upload(local, &id, remote).await?;
+                    self.upload(local, &id, remote, opts.transfer_delay).await?;
                 }
                 Ok(None)
             };
@@ -1554,7 +1584,7 @@ impl Client {
             let pull_fut = async {
                 for spec in &opts.pull {
                     if let Some((remote_path, local_path)) = spec.split_once(':') {
-                        self.download(&id, remote_path, Path::new(local_path))
+                        self.download(&id, remote_path, Path::new(local_path), opts.transfer_delay)
                             .await?;
                     }
                 }
@@ -1844,9 +1874,9 @@ impl Client {
                     (None, Some((id, path))) => {
                         let local = Path::new(&from);
                         if recursive || local.is_dir() {
-                            self.upload_dir(local, id, path).await?
+                            self.upload_dir(local, id, path, Duration::ZERO).await?
                         } else {
-                            self.upload(local, id, path).await?
+                            self.upload(local, id, path, Duration::ZERO).await?
                         }
                     }
                     (Some((id, path)), None) => {
@@ -1854,7 +1884,7 @@ impl Client {
                         if recursive {
                             self.download_dir(id, path, local).await?
                         } else {
-                            self.download(id, path, local).await?
+                            self.download(id, path, local, Duration::ZERO).await?
                         }
                     }
                     _ => return Err(Failure::local("one_side_must_be_a_sandbox_path")),
@@ -1865,6 +1895,7 @@ impl Client {
                 profile,
                 requirements,
                 push,
+                transfer_delay_ms,
                 sync,
                 dest,
                 pull,
@@ -1881,6 +1912,7 @@ impl Client {
                             profile,
                             requirements,
                             push,
+                            transfer_delay: Duration::from_millis(transfer_delay_ms.into()),
                             sync,
                             dest,
                             pull,
@@ -2292,6 +2324,7 @@ pub fn schema() -> Value {
                 "description": "Create an ephemeral sandbox, optionally sync a local directory, execute a command streaming output, pull artifacts, and destroy the sandbox on exit.",
                 "notes": "Handles SIGINT (exit 130), SIGTERM (exit 143), and SIGHUP (exit 129): cancels any running guest command and destroys the sandbox unless --keep is passed.",
                 "args": with_target(json!([
+                    {"name":"--transfer-delay-ms","type":"integer","required":false,"description":"Milliseconds to wait before each upload or download chunk (default 0)"},
                     {"name":"--push","type":"string","required":false,"repeatable":true,"description":"Upload LOCAL:/absolute/guest/path before execution"},
                     {"name": "--sync", "type": "string", "required": false, "description": "Local directory to sync into the sandbox before running"},
                     {"name": "--dest", "type": "string", "required": false, "default": "/tmp/workspace", "description": "Destination path in the sandbox for --sync"},

@@ -40,6 +40,7 @@ struct Husker {
     files: HashMap<String, Vec<u8>>,
     /// Each file write: whether it appended, its mode and its byte count.
     writes: Vec<(bool, Value, usize)>,
+    transfers: Vec<std::time::Instant>,
     cancelled: bool,
     file_status: Option<StatusCode>,
     without_sandbox_routes: bool,
@@ -274,6 +275,7 @@ async fn husker(
             if append && s.refuse_append {
                 return StatusCode::CONFLICT.into_response();
             }
+            s.transfers.push(std::time::Instant::now());
             s.writes.push((append, body["mode"].clone(), data.len()));
             let file = s.files.entry(path).or_default();
             if !append {
@@ -283,6 +285,7 @@ async fn husker(
             Json(json!({"bytes_written": data.len()})).into_response()
         }
         ("POST", "files/read") => {
+            s.transfers.push(std::time::Instant::now());
             s.reads.push(body.clone());
             match s.files.get(body["path"].as_str().unwrap()) {
                 Some(file) => {
@@ -3030,5 +3033,49 @@ fn packages_require_named_sandbox_grants_and_protected_credentials() {
             .packages
             .insert("archive".into(), spec.clone());
         assert!(cfg.validate().is_err(), "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn run_paces_each_push_and_pull_chunk() {
+    let mut f = fixture().await;
+    let api = f.api.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input");
+    let dst = dir.path().join("output");
+    let content = vec![42; 1_048_577];
+    std::fs::write(&src, &content).unwrap();
+    let push = format!("{}:/home/runner/input", src.display());
+    let pull = format!("/home/runner/input:{}", dst.display());
+    let run = tokio::spawn(async move {
+        sandbox(
+            &api,
+            AGENTS,
+            &[
+                "run",
+                "agent-box",
+                "--transfer-delay-ms",
+                "200",
+                "--push",
+                &push,
+                "--pull",
+                &pull,
+                "--",
+                "/bin/true",
+            ],
+        )
+        .await
+    });
+    while !run.is_finished() {
+        f.tick(chrono::Utc::now().timestamp()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (code, _, err) = run.await.unwrap();
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(dst).unwrap(), content);
+    let husker = f.husker.lock().unwrap();
+    assert_eq!(husker.transfers.len(), 4);
+    for pair in husker.transfers.windows(2) {
+        assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(200));
     }
 }

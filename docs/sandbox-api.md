@@ -242,7 +242,8 @@ bundle, update its grant and create a new lease.
 ### Match a sandbox
 
 `husker-fleet sandbox capacity` lists profile IDs, OS, architecture, CPU and
-memory allocations, capabilities, network mode, lifetime and renewal window.
+memory allocations, disk reservations, capabilities, network mode, lifetime
+and renewal window. A null `disk_mib` means the profile makes no disk guarantee.
 Availability is a ledger estimate. `warm` means a standby is ready to claim,
 `fits` means the profile fits a worker's current reservation budget and
 `queued` means no worker currently fits. Each profile is evaluated independently.
@@ -281,6 +282,10 @@ requirements. A missing disk declaration cannot satisfy a disk minimum.
 Use repeated `--push LOCAL:/absolute/guest/path` arguments with `run` for
 individual files. Uploads run after directory sync and before the command.
 The parent directory must exist and support writes by the guest user.
+For workers with request limits, `--transfer-delay-ms 700` waits 700 ms
+before each 1 MiB chunk across sync, pushes and pulls (default 0). This
+limits one client to about 86 chunks per minute. Allow for transfer time
+when choosing the lease lifetime.
 
 ```sh
 husker-fleet sandbox run --os linux --arch x64 --cpus 2 --memory 1G --disk 4G \
