@@ -1,0 +1,9 @@
+# A zero limit keeps all jobs on Fleet and reports blocked overflow decisions.
+monthly_limit_cents = 0
+
+[jobs.test]
+repository = "example/private-pilot"
+profile = "private-linux"
+queue_secs = 120
+reserve_cents = 20
+token_sha256 = "replace-with-the-lowercase-sha256-of-a-new-random-token"

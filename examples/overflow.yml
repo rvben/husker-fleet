@@ -1,0 +1,34 @@
+name: Trusted Linux tests
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  route:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      hosted: ${{ steps.decide.outputs.hosted }}
+      attempt: ${{ steps.decide.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: decide
+        run: make fleet-route
+        env:
+          FLEET_ROUTE_HOST: ${{ vars.FLEET_ROUTE_HOST }}
+          FLEET_ROUTE_TOKEN: ${{ secrets.FLEET_ROUTE_TOKEN }}
+          FLEET_ROUTE_JOB: test
+  test:
+    needs: route
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.route.result == 'success' && needs.route.outputs.hosted == 'true' && needs.route.outputs.attempt == github.run_attempt && 'ubuntu-24.04' || 'fleet-linux' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: make check

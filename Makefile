@@ -26,3 +26,7 @@ msrv:
 audit:
 	cargo audit --file Cargo.lock
 	cargo audit --file windows-worker/Cargo.lock
+
+.PHONY: fleet-route
+fleet-route:
+	python3 examples/fleet-route.py

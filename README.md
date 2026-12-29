@@ -391,6 +391,56 @@ Existing compatible images keep the guest marker path `/etc/runner-fleet-image`.
 
 A guest has 120 seconds to become ready on Linux, 480 seconds on macOS, and 600 seconds on Windows. Set `--linux-boot-timeout HOST=SECONDS` on `run` or `tick` if a worker needs a different Linux boot window. Repeat the flag for additional hosts. The window is measured from the start of the VM lifetime and cannot extend the guest lifetime. A guest that is too slow to finish the image check is checked again within the same window; a guest whose image fails the check is rejected at once.
 
+## GitHub-hosted overflow
+
+For trusted jobs that can run on either platform, choose a runner before
+GitHub queues the job. The [example workflow](examples/overflow.yml) keeps
+both labels in the workflow. The router returns a boolean. It never moves,
+cancels or repeats an existing job. Keep delivery, signing, network-dependent
+checks and Fleet smoke tests on their dedicated runners.
+
+Fleet prefers its own workers. It considers overflow when every compatible
+worker is offline, drained, quarantined or behind an open circuit, or when
+a still-valid automatic request for the same profile has already waited
+at least `queue_secs`. A busy worker alone does not trigger spending.
+The queue test uses existing demand, so the first job in a burst can still
+wait. New decisions return to Fleet as workers recover and queues clear.
+The [GitHub App example](deploy/fleet.app.example.toml) enables recovery
+probes after five minutes. Operator drains remain in force.
+
+1. Run the controller with `--live --discover`. Copy the
+   [overflow policy](examples/overflow.toml) outside the checkout. Give each
+   eligible job a unique name, matching repository, automatic GitHub profile
+   and separate random token. For example, generate 32 bytes with
+   `openssl rand -hex 32`. Store the token as a repository secret. Put only its
+   lowercase SHA-256 digest in the policy, hashing the token text without
+   a trailing newline. Keep the monthly limit at zero to observe decisions.
+2. Start the router with access to the controller ledger. Restart it after
+   policy edits. Expose only `POST /v1/github/route` through an HTTPS proxy.
+   Set `FLEET_ROUTE_HOST` to its hostname, without scheme or path.
+3. Copy the [Python helper](examples/fleet-route.py) and the `fleet-route`
+   Make target into the consuming repository. Adapt the example workflow
+   for trusted pushes. Use a separate decision for each job and matrix leg.
+   The example uses a GitHub-hosted routing job, which can itself consume
+   minutes. An existing trusted prerequisite can run the same step.
+   A failed request, stale controller heartbeat or missing decision leaves
+   the Fleet label in place. A partial rerun cannot reuse a hosted decision
+   from a different attempt.
+
+```sh
+husker-fleet --state "$state" overflow --policy /etc/husker-fleet/overflow.toml
+# In another terminal
+husker-fleet --state "$state" overflow-report
+```
+
+The report groups decisions by job and reason for the current UTC month.
+Each hosted decision reserves `reserve_cents` once per job, run ID and attempt.
+Set it to cover the full job timeout at the applicable runner rate, rounded
+up. All jobs share `monthly_limit_cents`. Insufficient budget keeps the job
+on Fleet. Reservations include cancelled and short jobs and exclude the
+routing step. They bound the router's allocations. Check actual charges
+and set account spending limits separately in GitHub.
+
 ## Development
 
 Install OpenSSL with the `openssl` executable on your PATH, then run `make check` from the repository root. The test suite creates temporary signing keys. To exercise a direct job through the controller against a local test worker, including result retrieval after a restart, use the focused test below.

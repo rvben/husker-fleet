@@ -110,7 +110,7 @@ pub fn report(store: &Store, now: i64) -> Result<Report> {
     store.consistent_read(|store| build_report(store, now))
 }
 
-fn fresh_reachability_from(monitor: &Value, host: &str, now: i64) -> Option<bool> {
+pub(crate) fn fresh_reachability_from(monitor: &Value, host: &str, now: i64) -> Option<bool> {
     let cadence = monitor["monitor:controller"]["interval_secs"]
         .as_i64()
         .unwrap_or(5)

@@ -126,6 +126,15 @@ enum Command {
     Backup { destination: PathBuf },
     /// Initialize a new private state directory from a verified backup directory.
     Restore { source: PathBuf },
+    /// Serve opt-in GitHub runner decisions on loopback using the controller ledger.
+    Overflow {
+        #[arg(long, default_value = "127.0.0.1:8789")]
+        listen: std::net::SocketAddr,
+        #[arg(long)]
+        policy: PathBuf,
+    },
+    /// Show this UTC month's routing decisions and reserved amounts by job.
+    OverflowReport,
     /// Receive signed provider notifications on loopback; never allocates runners.
     Webhook {
         #[arg(long, default_value = "127.0.0.1:8787")]
@@ -739,6 +748,9 @@ async fn main() -> Result<()> {
         let cfg = cli.config.exists().then_some(cli.config.as_path());
         return ui::serve(&state, cfg, listen, None).await;
     }
+    if let Command::Overflow { listen, policy } = cli.command {
+        return husker_fleet::overflow::serve(state, listen, &policy).await;
+    }
     if let Command::Api { listen } = cli.command {
         return husker_fleet::api::serve(&state, &cli.config, listen).await;
     }
@@ -961,6 +973,7 @@ async fn main() -> Result<()> {
             | Command::Insights { .. }
             | Command::Bottlenecks { .. }
             | Command::Simulate { .. }
+            | Command::OverflowReport
             | Command::Capacity
             | Command::Explain { .. }
             | Command::Describe { .. }
@@ -989,6 +1002,7 @@ async fn main() -> Result<()> {
         | Command::Doctor
         | Command::Api { .. }
         | Command::Sandbox { .. }
+        | Command::Overflow { .. }
         | Command::Webhook { .. } => unreachable!(),
         Command::Image { action } => match action {
             ImageAction::Build { .. }
@@ -1253,6 +1267,10 @@ async fn main() -> Result<()> {
                     .context("no measured reservations for this worker")?,
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::OverflowReport => {
+            let report = store.overflow_report(chrono::Utc::now())?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Capacity => {
             let config = load(&cli.config)?;

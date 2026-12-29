@@ -323,6 +323,11 @@ impl Store {
                 delivery TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, received_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS webhook_hints (
                 repository TEXT PRIMARY KEY, generation INTEGER NOT NULL, pending_since INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS overflow_routes (
+                job TEXT NOT NULL, run_id INTEGER NOT NULL, attempt INTEGER NOT NULL,
+                month TEXT NOT NULL, reason TEXT NOT NULL, reserved_cents INTEGER NOT NULL,
+                PRIMARY KEY (job,run_id,attempt));
+            CREATE INDEX IF NOT EXISTS overflow_month ON overflow_routes(month);
             CREATE TABLE IF NOT EXISTS audit (
                 seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, entry TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS leases_unfinished ON leases (seq)
@@ -1817,7 +1822,11 @@ impl Store {
 }
 
 impl Store {
-    fn owner_limit_allows(config: Option<&Config>, active: &[Lease], owner: &str) -> bool {
+    pub(crate) fn owner_limit_allows(
+        config: Option<&Config>,
+        active: &[Lease],
+        owner: &str,
+    ) -> bool {
         config
             .and_then(|config| config.owner_limits.get(owner))
             .is_none_or(|limit| {

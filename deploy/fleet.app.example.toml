@@ -1,4 +1,7 @@
 # One central controller. Add other Husker hosts here as network capacity grows.
+# Recheck quarantined workers after five minutes. Operator drains stay in force.
+auto_resume_quarantined_secs = 300
+
 [github_app]
 app_id = "123456"
 installation_id = 12345678

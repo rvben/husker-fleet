@@ -200,7 +200,7 @@ fn drained(db: &Connection, host: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
-pub(super) fn evaluate<'a>(
+pub(crate) fn evaluate<'a>(
     db: &Connection,
     config: &'a Config,
     leases: &[Lease],
@@ -498,7 +498,7 @@ impl Lease {
     }
 }
 
-pub(super) fn warm<'a>(
+pub(crate) fn warm<'a>(
     db: &Connection,
     leases: &'a [Lease],
     p: &Profile,
@@ -568,7 +568,7 @@ pub(super) fn owner_limit(profile: &Profile) -> Placement {
         .collect()
 }
 
-pub(super) fn active(db: &Connection) -> Result<Vec<Lease>> {
+pub(crate) fn active(db: &Connection) -> Result<Vec<Lease>> {
     let mut stmt = db.prepare(super::UNFINISHED)?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()

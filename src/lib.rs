@@ -13,6 +13,7 @@ pub mod insights;
 pub mod mcp;
 pub mod notify;
 pub mod ops;
+pub mod overflow;
 pub mod ports;
 pub mod publish;
 pub mod sandbox;
