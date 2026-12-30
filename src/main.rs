@@ -176,6 +176,12 @@ enum Command {
     /// Stop new admissions while allowing existing leases to finish.
     Drain {
         host: String,
+        /// Team or maintenance task responsible for returning the worker.
+        #[arg(long, requires = "reason")]
+        owner: Option<String>,
+        /// Short maintenance reason, recorded in the operator audit log.
+        #[arg(long, requires = "owner")]
+        reason: Option<String>,
         /// End remaining leases on this host once this many seconds have passed.
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=86400))]
         deadline_secs: Option<u32>,
@@ -497,6 +503,7 @@ fn describe_host(config: &Config, store: &Store, id: &str, now: i64) -> Result<s
         "drained": drained,
         "quarantined": quarantined,
         "drain_deadline": drain_deadline,
+        "drain_context": if drained { store.observation_value(&format!("drain:context:{id}"))? } else { None },
         "circuit_open": circuit_open,
         "circuit_failures": store.host_circuit_failures(&host.id)?,
         "reachable": reachable,
@@ -1477,20 +1484,18 @@ async fn main() -> Result<()> {
         }
         Command::Drain {
             host,
+            owner,
+            reason,
             deadline_secs,
             wait,
             wait_timeout_secs,
         } => {
             let config = load(&cli.config)?;
             ensure!(config.hosts.iter().any(|h| h.id == host), "unknown host");
-            let deadline =
-                deadline_secs.map(|secs| chrono::Utc::now().timestamp() + i64::from(secs));
-            store.drain_with_deadline(&host, true, deadline)?;
-            record_audit(
-                &store,
-                "drain",
-                serde_json::json!({"host": host, "deadline_secs": deadline_secs}),
-            );
+            let context = owner
+                .zip(reason)
+                .map(|(owner, reason)| husker_fleet::store::DrainContext { owner, reason });
+            store.operator_drain(&host, deadline_secs, context)?;
             notify::wake(&state);
             if wait {
                 let started = std::time::Instant::now();

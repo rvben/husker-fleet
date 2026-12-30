@@ -122,6 +122,88 @@ fn cli(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn attributed_drains_require_complete_context_and_keep_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(cli(root, &["init"]).status.success());
+    std::fs::write(
+        root.join("state/drain-policy.toml"),
+        "require_context = ['linux-pilot']",
+    )
+    .unwrap();
+    let store = husker_fleet::store::Store::open(&root.join("state")).unwrap();
+    assert!(store.drain("linux-pilot", true).is_err());
+    store.drain("other", true).unwrap();
+    assert!(store.drained("other").unwrap());
+    for extra in [
+        vec![],
+        vec!["--owner", "ops"],
+        vec!["--reason", "maintenance"],
+        vec!["--owner", " ", "--reason", "maintenance"],
+        vec!["--owner", "ops", "--reason", "two\nlines"],
+    ] {
+        let out = cli(root, &[&["drain", "linux-pilot"][..], &extra].concat());
+        assert!(!out.status.success(), "accepted {extra:?}");
+        assert!(!store.drained("linux-pilot").unwrap());
+    }
+    let out = cli(
+        root,
+        &[
+            "drain",
+            "linux-pilot",
+            "--owner",
+            "ops",
+            "--reason",
+            "kernel upgrade",
+            "--deadline-secs",
+            "60",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let describe = || {
+        serde_json::from_slice::<Value>(&cli(root, &["describe", "linux-pilot", "--host"]).stdout)
+            .unwrap()
+    };
+    let row = describe();
+    assert_eq!(row["drain_context"]["owner"], "ops");
+    assert_eq!(row["drain_context"]["reason"], "kernel upgrade");
+    assert!(row["drain_deadline"].is_number());
+    assert!(cli(root, &["resume", "linux-pilot"]).status.success());
+    assert!(describe()["drain_context"].is_null());
+    let entries = store.audit_log(10).unwrap();
+    assert_eq!(entries[0]["owner"], "ops");
+    assert_eq!(entries[0]["reason"], "kernel upgrade");
+    assert_eq!(entries[0]["deadline_secs"], 60);
+    assert_eq!(entries.len(), 2);
+    std::fs::write(root.join("state/drain-policy.toml"), "misspelled = []").unwrap();
+    assert!(!cli(root, &["drain", "linux-pilot"]).status.success());
+    assert!(!store.drained("linux-pilot").unwrap());
+    std::fs::remove_file(root.join("state/drain-policy.toml")).unwrap();
+    std::os::unix::fs::symlink("missing", root.join("state/drain-policy.toml")).unwrap();
+    assert!(!cli(root, &["drain", "linux-pilot"]).status.success());
+}
+
+#[test]
+fn failed_audit_does_not_leave_an_unattributed_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(cli(root, &["init"]).status.success());
+    let db = rusqlite::Connection::open(root.join("state/fleet.sqlite3")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'no audit'); END;").unwrap();
+    assert!(!cli(root, &["drain", "linux-pilot"]).status.success());
+    assert!(
+        !husker_fleet::store::Store::open(&root.join("state"))
+            .unwrap()
+            .drained("linux-pilot")
+            .unwrap()
+    );
+}
+
+#[test]
 fn drain_wait_times_out_and_then_returns_after_active_leases_finish() {
     use husker_fleet::store::Store;
     let dir = tempfile::tempdir().unwrap();

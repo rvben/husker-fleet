@@ -212,6 +212,19 @@ pub type Work = Vec<(String, String, bool)>;
 
 pub struct Store {
     pub(crate) conn: Connection,
+    directory: Option<std::path::PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrainPolicy {
+    require_context: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct DrainContext {
+    pub owner: String,
+    pub reason: String,
 }
 
 /// Its first condition is the one the `leases_unfinished` index is built on,
@@ -265,7 +278,10 @@ impl Store {
                 r.get(0)
             })?;
         ensure!(version == "1", "unsupported state schema");
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            directory: Some(directory.to_owned()),
+        })
     }
 
     pub fn consistent_read<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
@@ -303,14 +319,14 @@ impl Store {
                 .mode(0o600)
                 .open(&path)?;
         }
-        Self::from_connection(Connection::open(path)?)
+        Self::from_connection(Connection::open(path)?, Some(directory))
     }
 
     pub fn memory() -> Result<Self> {
-        Self::from_connection(Connection::open_in_memory()?)
+        Self::from_connection(Connection::open_in_memory()?, None)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self> {
+    fn from_connection(conn: Connection, directory: Option<&Path>) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -347,7 +363,10 @@ impl Store {
             "INSERT OR IGNORE INTO meta VALUES ('instance',?1)",
             [uuid::Uuid::new_v4().to_string()],
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            directory: directory.map(Path::to_owned),
+        })
     }
 
     pub fn controller_lock(directory: &Path) -> Result<File> {
@@ -1272,7 +1291,76 @@ impl Store {
         drained: bool,
         deadline: Option<i64>,
     ) -> Result<()> {
+        self.set_drain(host, drained, deadline, None, None)
+    }
+
+    pub fn operator_drain(
+        &self,
+        host: &str,
+        deadline_secs: Option<u32>,
+        context: Option<DrainContext>,
+    ) -> Result<()> {
+        let at = chrono::Utc::now().timestamp();
+        let entry = serde_json::json!({
+            "at": at, "audit": "drain", "actor": "cli", "host": host,
+            "deadline_secs": deadline_secs,
+            "owner": context.as_ref().map(|c| &c.owner),
+            "reason": context.as_ref().map(|c| &c.reason),
+        });
+        self.set_drain(
+            host,
+            true,
+            deadline_secs.map(|s| at + i64::from(s)),
+            context,
+            Some(entry),
+        )
+    }
+
+    fn set_drain(
+        &self,
+        host: &str,
+        drained: bool,
+        deadline: Option<i64>,
+        context: Option<DrainContext>,
+        audit: Option<serde_json::Value>,
+    ) -> Result<()> {
+        if drained && let Some(directory) = &self.directory {
+            let path = directory.join("drain-policy.toml");
+            if path.is_symlink() || path.try_exists()? {
+                ensure!(
+                    !path.is_symlink() && path.is_file(),
+                    "expected a regular drain-policy.toml file"
+                );
+                let policy: DrainPolicy = toml::from_str(&std::fs::read_to_string(path)?)?;
+                ensure!(
+                    context.is_some() || !policy.require_context.iter().any(|id| id == host),
+                    "use drain {host} --owner TEAM --reason TEXT for this worker"
+                );
+            }
+        }
+        if let Some(c) = &context {
+            for (name, value, limit) in [("owner", &c.owner, 64), ("reason", &c.reason, 256)] {
+                ensure!(
+                    !value.trim().is_empty()
+                        && value.len() <= limit
+                        && !value.contains(char::is_control),
+                    "drain {name} must be nonempty, single-line and at most {limit} bytes"
+                );
+            }
+        }
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let context_key = format!("drain:context:{host}");
+        if let Some(c) = context {
+            tx.execute(
+                "INSERT INTO meta VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![context_key, serde_json::to_string(&c)?],
+            )?;
+        } else {
+            tx.execute("DELETE FROM meta WHERE key=?1", [context_key])?;
+        }
+        if let Some(entry) = audit {
+            Self::append_audit(&tx, &entry)?;
+        }
         tx.execute(
             "INSERT INTO drains VALUES (?1,?2) ON CONFLICT(host) DO UPDATE SET drained=excluded.drained",
             params![host, drained],
@@ -1317,6 +1405,10 @@ impl Store {
     pub fn resume(&self, host: &str) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM drains WHERE host=?1", [host])?;
+        tx.execute(
+            "DELETE FROM meta WHERE key=?1",
+            [format!("drain:context:{host}")],
+        )?;
         tx.execute(
             "DELETE FROM meta WHERE key IN (?1,?2,?3)",
             params![
@@ -1403,10 +1495,16 @@ impl Store {
     }
 
     pub fn record_audit(&self, entry: &serde_json::Value) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::append_audit(&tx, entry)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn append_audit(tx: &rusqlite::Transaction<'_>, entry: &serde_json::Value) -> Result<()> {
         let at = entry["at"]
             .as_i64()
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO audit(at, entry) VALUES (?1,?2)",
             params![at, entry.to_string()],
@@ -1415,7 +1513,6 @@ impl Store {
         if max > 10_000 {
             tx.execute("DELETE FROM audit WHERE seq <= ?1", [max - 10_000])?;
         }
-        tx.commit()?;
         Ok(())
     }
 

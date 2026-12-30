@@ -133,6 +133,19 @@ has cleaned up every lease assigned to that host, for rolling maintenance
 (default timeout 300 seconds). A plain `drain` clears any deadline. `resume`
 clears drain, circuit and quarantine state.
 
+Use `drain HOST --owner build-ops --reason "replace worker image"` to record
+who will return the worker and why it is unavailable. Use a team or task
+identifier and a short explanation without secrets. Both are self-reported.
+`describe HOST --host` shows the active `drain_context`. The `audit` entry
+survives resume. The drain, its deadline and the CLI audit entry commit together.
+
+To require both fields for selected workers, put
+`require_context = ["worker-a", "worker-b"]` in `drain-policy.toml` in the
+private state directory. Manage this file alongside the inventory and restore
+it separately from a ledger backup. These workers must be drained from the CLI.
+Unattributed requests from the web and terminal dashboards are rejected.
+Resume remains available from all three interfaces.
+
 Linux profiles can replace `rootfs`/`kernel`/`initrd` with a digest-pinned
 `image = "oci://registry/repo@sha256:..."` boot bundle (or an unsigned
 `https://origin/path@sha256:...` archive, which cannot use `image_trust`),
